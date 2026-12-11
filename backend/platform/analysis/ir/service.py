@@ -717,6 +717,7 @@ class IRConstructionService:
                             m3_transformation_version=self._analyzer_version,
                             metadata={
                                 "source_module": fact.source_module,
+                                "relative_level": fact.relative_level,
                                 "imported_name": fact.imported_name,
                                 "local_alias": fact.local_alias,
                                 "is_type_only": fact.is_type_only,

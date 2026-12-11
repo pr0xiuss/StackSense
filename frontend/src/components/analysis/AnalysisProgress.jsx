@@ -66,10 +66,10 @@ export default function AnalysisProgress({ analysis }) {
   }
 
   const completeness = analysis?.completeness;
-  const analyzedFiles = completeness?.analyzed_files_count ?? 0;
-  const failedFiles = completeness?.failed_files_count ?? 0;
-  const excludedFiles = completeness?.excluded_files_count ?? 0;
-  const unsupportedFiles = completeness?.unsupported_files_count ?? 0;
+  const analyzedFiles = completeness?.analyzed_files_count;
+  const failedFiles = completeness?.failed_files_count;
+  const excludedFiles = completeness?.excluded_files_count;
+  const unsupportedFiles = completeness?.unsupported_files_count;
 
   return (
     <div className="analysis-progress-container">
@@ -98,13 +98,13 @@ export default function AnalysisProgress({ analysis }) {
         <div className="analysis-metric-card">
           <span className="metric-label">Files Analyzed</span>
           <div className="metric-value-row">
-            <span className="metric-primary-value">{analyzedFiles.toLocaleString()}</span>
+            <span className="metric-primary-value">{analyzedFiles?.toLocaleString() ?? 'Unavailable'}</span>
             <span className="metric-sub-value">
-              {failedFiles > 0 ? `${failedFiles} failed` : `${excludedFiles} excluded`}
+              {failedFiles > 0 ? `${failedFiles} failed` : excludedFiles == null ? 'Coverage unavailable' : `${excludedFiles} excluded`}
             </span>
           </div>
           <div className="metric-extra-info">
-            <span>{unsupportedFiles} unsupported</span>
+            {unsupportedFiles != null && <span>{unsupportedFiles} unsupported</span>}
             {completeness?.is_partial && <span className="partial-badge">Partial Run</span>}
           </div>
         </div>

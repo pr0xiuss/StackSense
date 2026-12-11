@@ -535,6 +535,7 @@ class SqlAlchemyArchitectureRepository(ArchitecturePublicationRepository):
         offset: int,
         kind: str | None = None,
         status: str | None = None,
+        search: str | None = None,
     ) -> ArchitecturePage[ArchitectureEntity]:
         if not self._is_published(version_id, project_id):
             return ArchitecturePage((), 0)
@@ -543,6 +544,8 @@ class SqlAlchemyArchitectureRepository(ArchitecturePublicationRepository):
             filters.append(ArchitectureEntityModel.kind == kind)
         if status is not None:
             filters.append(ArchitectureEntityModel.status == status)
+        if search is not None and search.strip():
+            filters.append(ArchitectureEntityModel.name.ilike(f"%{search.strip()}%"))
         total = int(
             self._session.scalar(
                 select(func.count())

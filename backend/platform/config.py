@@ -18,6 +18,27 @@ class Settings(BaseSettings):
     log_level: str = "INFO"
     storage_root: str = "data/storage"
 
+    # P5 delivery: no unmeasured operational defaults or automatic activation.
+    delivery_dispatch_enabled: bool = False
+    delivery_operational_approval: bool = False
+    delivery_runtime_json: str | None = None
+    delivery_policy_json: str | None = None
+    delivery_fleet_json: str | None = None
+    delivery_manual_retry_json: str | None = None
+    delivery_search_reprojection_json: str | None = None
+
+    # M4 is opt-in; configuration is not evidence of deployment conformance.
+    diagram_enabled: bool = False
+    diagram_operational_approval: bool = False
+    diagram_deployment_json: SecretStr | None = None
+    stacksense_local_diagrams: bool = False
+
+    # M5 is opt-in; configuration is not evidence of deployment conformance.
+    report_enabled: bool = False
+    report_operational_approval: bool = False
+    report_deployment_json: SecretStr | None = None
+    report_cursor_secret: SecretStr | None = None
+
     # Repository source acquisition
     allowed_source_roots: list[str] = [
         "data/staged",
@@ -86,6 +107,15 @@ class Settings(BaseSettings):
         ge=1024,
     )
 
+    # P5 search deployment is absent until operational limits are approved.
+    search_deployment_json: SecretStr | None = None
+    search_cursor_secret: SecretStr | None = None
+
+    @field_validator("search_deployment_json", "search_cursor_secret", mode="before")
+    @classmethod
+    def optional_search_secret(cls, value: Any) -> Any:
+        return None if value == "" else value
+
     # Architecture graph infrastructure (Phase 4 Module 1 Batch 1)
     neo4j_uri: str = "bolt://localhost:7687"
     neo4j_user: str = "neo4j"
@@ -151,6 +181,10 @@ class Settings(BaseSettings):
         "stacksense-insecure-dev-graph-cursor-secret-at-least-32-bytes"
     )
     graph_query_cursor_ttl_seconds: int = Field(default=900, ge=60, le=86400)
+
+    # Controlled Retrieval and Evidence Context (Phase 5 Module 3, optional/additive)
+    retrieval_policy_json: str | None = None
+    retrieval_cursor_secret: SecretStr | None = None
 
     jwt_secret_key: SecretStr = SecretStr(
         "stacksense-insecure-dev-secret-key-change-in-production-at-least-32-bytes"
@@ -238,6 +272,15 @@ class Settings(BaseSettings):
             raise ValueError(
                 "GRAPH_QUERY_CURSOR_SECRET_KEY must contain at least "
                 "32 characters in production"
+            )
+        if (
+            self.app_env.lower() in {"production", "prod"}
+            and self.retrieval_cursor_secret is not None
+            and len(self.retrieval_cursor_secret.get_secret_value()) < 32
+        ):
+            raise ValueError(
+                "RETRIEVAL_CURSOR_SECRET must contain at least 32 characters "
+                "in production"
             )
         if self.graph_query_default_depth > self.graph_query_max_depth:
             raise ValueError("graph query default depth cannot exceed max depth")

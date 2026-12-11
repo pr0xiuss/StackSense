@@ -6,6 +6,13 @@ import AnalysisProgress from '../../src/components/analysis/AnalysisProgress.jsx
 afterEach(cleanup);
 
 describe('AnalysisProgress', () => {
+  it('does not invent zero file counts when completeness is unavailable', () => {
+    render(<AnalysisProgress analysis={{ status: 'completed', stages: [], completeness: null }} />);
+    expect(screen.getByText('Unavailable')).toBeInTheDocument();
+    expect(screen.getByText('Coverage unavailable')).toBeInTheDocument();
+    expect(screen.queryByText('0 unsupported')).not.toBeInTheDocument();
+  });
+
   it('preserves complete long stage labels and exposes their full title', () => {
     render(
       <AnalysisProgress

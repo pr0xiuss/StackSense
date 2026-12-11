@@ -72,6 +72,7 @@ class _QueryStub:
         offset: int,
         kind: str | None = None,
         status: str | None = None,
+        search: str | None = None,
     ) -> ArchitectureCollectionResponse:
         entity = ArchitectureEntityResponse(
             id=uuid4(),

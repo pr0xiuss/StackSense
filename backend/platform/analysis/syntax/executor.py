@@ -39,6 +39,7 @@ from backend.platform.analysis.syntax.model import (
     ExportKind,
     ImportFact,
     ImportKind,
+    ManifestFact,
     ParseStatus,
     ReferenceFact,
     ReferenceKind,
@@ -1362,6 +1363,20 @@ class ParserExecutor:
                         source_declaration_key=f.get("source_declaration_key"),
                         target_name=f["target_name"],
                         range=make_range(f["range"]),  # type: ignore[arg-type]
+                    )
+                )
+            elif "manifest_type" in f:
+                raw_range = f.get("range")
+                facts.append(
+                    ManifestFact(
+                        fact_key=f["fact_key"],
+                        manifest_type=f["manifest_type"],
+                        name=f["name"],
+                        version=f.get("version"),
+                        scope=f.get("scope"),
+                        is_dev=f.get("is_dev", False),
+                        raw_key=f.get("raw_key"),
+                        range=make_range(raw_range) if raw_range else None,
                     )
                 )
 

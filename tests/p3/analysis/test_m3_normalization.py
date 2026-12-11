@@ -308,6 +308,25 @@ class TestSyntaxAndFactNormalization:
         )
         assert unres.target_name == "os.path"
         assert unres.reason == IRUnresolvedReason.NOT_FOUND
+        imp_ev = next(ev for ev in doc.evidence if ev.source_fact_key == "imp::1")
+        assert imp_ev.metadata["relative_level"] == 0
+
+    def test_relative_import_level_is_preserved_in_evidence(self) -> None:
+        fact = create_mock_import_fact(
+            fact_key="relative-import", source_module="backend.infra", relative_level=1
+        )
+        doc = IRConstructionService().construct(
+            create_mock_inspection_result(
+                inventory=[create_mock_inventory_entry(path="src/utils.py")],
+                syntax_documents=[
+                    create_mock_syntax_document(path="src/utils.py", imports=[fact])
+                ],
+            )
+        )
+        evidence = next(
+            ev for ev in doc.evidence if ev.source_fact_key == "relative-import"
+        )
+        assert evidence.metadata["relative_level"] == 1
 
     def test_export_fact_local_resolves_and_external_unresolved(self) -> None:
         service = IRConstructionService()

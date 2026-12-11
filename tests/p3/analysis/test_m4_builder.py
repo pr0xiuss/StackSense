@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import UUID
 
 import pytest
@@ -18,6 +19,11 @@ from backend.platform.analysis.architecture import (
     ArchitectureUnresolvedReason,
     ArchitectureValidator,
 )
+from backend.platform.analysis.architecture.builder import (
+    _dependency_relationship_kind,
+    _relationship_kind_for_target,
+)
+from backend.platform.analysis.architecture.identity import _import_scope_evidence
 from backend.platform.analysis.ir import (
     IRCompleteness,
     IRConflict,
@@ -38,11 +44,93 @@ PROJECT_ID = UUID("20000000-0000-0000-0000-000000000002")
 REPOSITORY_ID = UUID("30000000-0000-0000-0000-000000000003")
 SNAPSHOT_ID = UUID("40000000-0000-0000-0000-000000000004")
 VERSION_ID = UUID("50000000-0000-0000-0000-000000000005")
+
+
+def test_import_scope_requires_unique_absolute_reachable_module() -> None:
+    def item(key: str, path: str, module: str | None = None, level: int = 0):
+        return replace(
+            _evidence(
+                key, source_record_type="import_fact" if module else "declaration_fact"
+            ),
+            path=path,
+            metadata={"source_module": module, "relative_level": level},
+        )
+
+    index = SimpleNamespace(
+        scope_for_path=lambda path: {
+            "api/main.py": "root:fastapi",
+            "other/main.py": "root:django",
+        }.get(path)
+    )
+    records = (
+        item("a", "api/main.py", "shared.service"),
+        item("b", "shared/service.py", "shared.client"),
+        item("target", "shared/client.py"),
+        item("relative", "api/main.py", "private.client", 1),
+        item("private", "private/client.py"),
+    )
+    resolved = _import_scope_evidence(records, index)
+    assert resolved["shared/client.py"] == ("root:fastapi", ("a", "b"))
+    assert "private/client.py" not in resolved
+    legacy = (
+        replace(records[0], metadata={"source_module": "shared.service"}),
+    ) + records[1:]
+    assert "shared/client.py" not in _import_scope_evidence(legacy, index)
+    shared = records + (item("other", "other/main.py", "shared.service"),)
+    assert "shared/client.py" not in _import_scope_evidence(shared, index)
+    ambiguous = records + (item("package", "shared/service/__init__.py"),)
+    assert "shared/client.py" not in _import_scope_evidence(ambiguous, index)
+
+
 GOLDENS = json.loads(
     (
         Path(__file__).parents[2] / "fixtures" / "p3" / "m4" / "framework_goldens.json"
     ).read_text(encoding="utf-8")
 )
+
+
+def test_database_dependencies_do_not_become_persistence_without_action_evidence():
+    source = SimpleNamespace(kind=ArchitectureEntityKind.DATA_REPOSITORY)
+    target = SimpleNamespace(kind=ArchitectureEntityKind.DATABASE)
+    assert (
+        _dependency_relationship_kind(source, target, {})
+        == ArchitectureRelationshipKind.DEPENDS_ON
+    )
+    assert (
+        _dependency_relationship_kind(source, target, {"persistence_action": []})
+        == ArchitectureRelationshipKind.DEPENDS_ON
+    )
+    assert (
+        _dependency_relationship_kind(source, target, {"persistence_action": "read"})
+        == ArchitectureRelationshipKind.DEPENDS_ON
+    )
+    assert (
+        _relationship_kind_for_target(
+            ArchitectureRelationshipKind.CALLS,
+            "rule",
+            source,
+            target,
+            {"persistence_action": "read"},
+        )[0]
+        == ArchitectureRelationshipKind.CALLS
+    )
+    assert (
+        _relationship_kind_for_target(
+            ArchitectureRelationshipKind.CALLS, "rule", source, target, {}
+        )[0]
+        == ArchitectureRelationshipKind.CALLS
+    )
+    assert (
+        _dependency_relationship_kind(source, target, {"persistence_action": "write"})
+        == ArchitectureRelationshipKind.PERSISTS_TO
+    )
+    assert _relationship_kind_for_target(
+        ArchitectureRelationshipKind.CALLS,
+        "rule",
+        source,
+        target,
+        {"persistence_action": "write"},
+    ) == (ArchitectureRelationshipKind.PERSISTS_TO, "rule.explicit_persistence_write")
 
 
 def _capacity(**overrides: int) -> ArchitectureCapacityConfig:
@@ -435,7 +523,7 @@ def test_infrastructure_promotion_and_dependency_semantics_are_precise() -> None
         ArchitectureEntityKind.LIBRARY,
     }
     assert {relationship.kind for relationship in model.relationships} == {
-        ArchitectureRelationshipKind.PERSISTS_TO,
+        ArchitectureRelationshipKind.DEPENDS_ON,
         ArchitectureRelationshipKind.CONNECTS_TO,
         ArchitectureRelationshipKind.PRODUCES,
         ArchitectureRelationshipKind.USES,

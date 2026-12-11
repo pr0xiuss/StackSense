@@ -24,7 +24,10 @@ from backend.platform.analysis.infra.lifecycle_model import (
     AnalysisModel,
     AnalysisStageModel,
 )
+from backend.platform.delivery.persistence import DELIVERY_TABLES
+from backend.platform.delivery.reprojection import SearchReprojectionOperation
 from backend.platform.dependency_injection import get_database_settings
+from backend.platform.diagrams.persistence import DIAGRAM_TABLES
 from backend.platform.graph.persistence import (
     GraphProjectionAttemptModel,
     GraphProjectionResourceModel,
@@ -33,9 +36,11 @@ from backend.platform.identity.infra.user_model import (
     UserCredentialModel,
     UserModel,
 )
+from backend.platform.knowledge.persistence import SEARCH_TABLES
 from backend.platform.projects.infra.access_model import ProjectAccessModel
 from backend.platform.projects.infra.base import Base
 from backend.platform.projects.infra.model import ProjectModel
+from backend.platform.reports.persistence import REPORT_TABLES
 from backend.platform.repositories.infra.model import RepositoryModel
 
 config = context.config
@@ -46,6 +51,7 @@ if config.config_file_name is not None:
 
 # Import persistence models above so they are registered with Base.metadata.
 _ = (
+    SearchReprojectionOperation,
     ProjectModel,
     ProjectAccessModel,
     RepositoryModel,
@@ -71,6 +77,10 @@ _ = (
 )
 
 target_metadata = Base.metadata
+_delivery_tables = DELIVERY_TABLES  # Additive P5 metadata registration only.
+_search_tables = SEARCH_TABLES
+_diagram_tables = DIAGRAM_TABLES
+_report_tables = REPORT_TABLES
 
 
 def get_database_url() -> str:

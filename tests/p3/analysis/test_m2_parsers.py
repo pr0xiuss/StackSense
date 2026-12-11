@@ -24,6 +24,8 @@ from backend.platform.analysis.syntax.executor import ParserExecutor
 from backend.platform.analysis.syntax.javascript import TreeSitterJsTsAdapter
 from backend.platform.analysis.syntax.model import (
     DeclarationKind,
+    ImportFact,
+    ManifestFact,
     ParseStatus,
     ReferenceFact,
     ReferenceKind,
@@ -33,6 +35,394 @@ from backend.platform.analysis.syntax.sandbox import (
     ParserSandboxError,
     _apply_resource_limits,
 )
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        (b"import importlib\nimportlib.import_module('elasticsearch')\n", True),
+        (b"importlib.import_module('elasticsearch')\n", False),
+        (
+            b"import importlib\nfrom unrelated import importlib\n"
+            b"importlib.import_module('elasticsearch')\n",
+            False,
+        ),
+        (
+            b"import importlib\nimportlib.import_module = fake\n"
+            b"importlib.import_module('elasticsearch')\n",
+            False,
+        ),
+        (
+            b"import importlib\nimportlib = fake\n"
+            b"importlib.import_module('elasticsearch')\n",
+            False,
+        ),
+        (b"import importlib\nimportlib.import_module('postgres://secret')\n", False),
+        (b"import importlib\nimportlib.import_module(variable)\n", False),
+    ],
+)
+def test_literal_dynamic_import_requires_unshadowed_importlib(source, expected):
+    result = PythonAstAdapter().parse(
+        ParserRequest(
+            artifact_id=uuid4(),
+            path="src/clients.py",
+            content=source,
+            language="python",
+        )
+    )
+    assert result.success and result.document is not None
+    imports = [
+        fact.source_module
+        for fact in result.document.facts
+        if isinstance(fact, ImportFact)
+    ]
+    assert ("elasticsearch" in imports) is expected
+    assert all("secret" not in module for module in imports)
+
+
+@pytest.mark.parametrize(
+    ("suffix", "expected_alias"),
+    [
+        (b"", "client_module"),
+        (b"client_module = other\n", None),
+        (b"def f(client_module): pass\n", None),
+        (b"from other import *\n", None),
+    ],
+)
+def test_dynamic_import_binding_is_only_recorded_when_unambiguous(
+    suffix, expected_alias
+):
+    result = PythonAstAdapter().parse(
+        ParserRequest(
+            artifact_id=uuid4(),
+            path="src/clients.py",
+            content=(
+                b"import importlib\n"
+                b"client_module = importlib.import_module('elasticsearch')\n" + suffix
+            ),
+            language="python",
+        )
+    )
+    assert result.success and result.document is not None
+    dynamic = next(
+        item
+        for item in result.document.facts
+        if isinstance(item, ImportFact) and item.source_module == "elasticsearch"
+    )
+    assert dynamic.local_alias == expected_alias
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        (
+            b"from celery import Celery\napp = Celery('x', "
+            b"broker='amqp://user:broker_secret@host:5672/vhost')",
+            True,
+        ),
+        (b"from celery import Celery\napp = Celery('x', broker=URL)", False),
+        (
+            b"from celery import Celery\nCelery = fake\n"
+            b"app = Celery('x', broker='amqp://host')",
+            False,
+        ),
+        (
+            b"from celery import Celery\napp = Celery('x', broker='unknown://host')",
+            False,
+        ),
+        (
+            b"from celery import Celery\n"
+            b"app = Celery('x', broker='amqp://host', **opts)",
+            False,
+        ),
+    ],
+)
+def test_celery_broker_protocol_only_from_literal_unambiguous_factory(source, expected):
+    result = PythonAstAdapter().parse(
+        ParserRequest(
+            artifact_id=uuid4(), path="src/worker.py", content=source, language="python"
+        )
+    )
+    assert result.success and result.document is not None
+    facts = [
+        item
+        for item in result.document.facts
+        if isinstance(item, ManifestFact)
+        and item.manifest_type == "celery_broker_configuration"
+    ]
+    assert bool(facts) is expected
+    if facts:
+        assert facts[0].name == "amqp"
+    assert "broker_secret" not in repr(result.document)
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        (b"return Settings()", True),
+        (b"return dynamic()", False),
+        (b"return Settings(custom=True)", False),
+    ],
+)
+def test_settings_broker_default_retains_no_connection_value(body, expected):
+    source = (
+        b"from pydantic_settings import BaseSettings\n"
+        b"class Settings(BaseSettings):\n"
+        b"    broker_url: str = 'amqp://user:default_secret@host/v'\n"
+        b"def get_settings():\n    " + body + b"\n"
+    )
+    result = PythonAstAdapter().parse(
+        ParserRequest(
+            artifact_id=uuid4(), path="app/config.py", content=source, language="python"
+        )
+    )
+    assert result.success and result.document is not None
+    facts = [
+        item
+        for item in result.document.facts
+        if isinstance(item, ManifestFact)
+        and item.manifest_type == "settings_broker_default"
+    ]
+    assert bool(facts) is expected
+    if facts:
+        assert (facts[0].name, facts[0].scope, facts[0].version) == (
+            "amqp",
+            "get_settings",
+            "broker_url",
+        )
+    assert "default_secret" not in repr(result.document)
+
+
+@pytest.mark.parametrize(
+    "shadow",
+    [
+        b"import other as BaseSettings\n",
+        b"from other import Settings\n",
+        b"from other import get_settings\n",
+    ],
+)
+def test_settings_broker_default_rejects_shadowed_provider_bindings(shadow):
+    source = (
+        b"from pydantic_settings import BaseSettings\n"
+        b"class Settings(BaseSettings):\n"
+        b"    broker_url: str = 'amqp://user:default_secret@host/v'\n"
+        b"def get_settings():\n    return Settings()\n" + shadow
+    )
+    result = PythonAstAdapter().parse(
+        ParserRequest(
+            artifact_id=uuid4(), path="app/config.py", content=source, language="python"
+        )
+    )
+    assert result.success and result.document is not None
+    assert not any(
+        isinstance(item, ManifestFact)
+        and item.manifest_type == "settings_broker_default"
+        for item in result.document.facts
+    )
+    assert "default_secret" not in repr(result.document)
+
+
+@pytest.mark.parametrize(
+    ("suffix", "expected"),
+    [
+        (b"", True),
+        (b"settings = other\n", False),
+        (b"settings.broker_url = other\n", False),
+        (b"get_settings = other\n", False),
+        (b"from unrelated import Celery\n", False),
+        (b"from unrelated import *\n", False),
+    ],
+)
+def test_celery_broker_settings_reference_requires_unambiguous_bindings(
+    suffix, expected
+):
+    source = (
+        b"from celery import Celery\n"
+        b"from app.config import get_settings\n"
+        b"settings = get_settings()\n"
+        b"app = Celery('worker', broker=settings.broker_url)\n" + suffix
+    )
+    result = PythonAstAdapter().parse(
+        ParserRequest(
+            artifact_id=uuid4(), path="app/worker.py", content=source, language="python"
+        )
+    )
+    assert result.success and result.document is not None
+    facts = [
+        item
+        for item in result.document.facts
+        if isinstance(item, ManifestFact)
+        and item.manifest_type == "celery_broker_settings_reference"
+    ]
+    assert bool(facts) is expected
+    if facts:
+        assert (facts[0].scope, facts[0].version, facts[0].name) == (
+            "app.config",
+            "get_settings",
+            "broker_url",
+        )
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        (
+            b"DATABASES = {'default': {'ENGINE': 'django.db.backends.postgresql', "
+            b"'PASSWORD': 'no-secret'}}",
+            True,
+        ),
+        (b"DATABASES = {'default': {'ENGINE': chosen}}", False),
+        (
+            b"DATABASES = {'default': {'ENGINE': 'django.db.backends.postgresql', "
+            b"'ENGINE': 'django.db.backends.mysql'}}",
+            False,
+        ),
+        (
+            b"DATABASES = {'default': {'ENGINE': 'django.db.backends.postgresql'}}\n"
+            b"DATABASES.update(extra)",
+            False,
+        ),
+        (
+            b"DATABASES = {'default': {'ENGINE': 'django.db.backends.postgresql', "
+            b"**other}}",
+            False,
+        ),
+        (b"DATABASES = {'default': {'ENGINE': 'custom.backend'}}", False),
+    ],
+)
+def test_database_configuration_extracts_literal_engine_without_connection_values(
+    source, expected
+):
+    result = PythonAstAdapter().parse(
+        ParserRequest(
+            artifact_id=uuid4(),
+            path="backend/settings.py",
+            content=source,
+            language="python",
+        )
+    )
+    assert result.success and result.document is not None
+    facts = [
+        item
+        for item in result.document.facts
+        if isinstance(item, ManifestFact)
+        and item.manifest_type == "database_configuration"
+    ]
+    assert bool(facts) is expected
+    if facts:
+        assert (facts[0].name, facts[0].scope) == ("postgresql", "default")
+    assert "no-secret" not in repr(result.document)
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        (
+            b"from sqlalchemy import create_engine\n"
+            b"db = create_engine('postgresql+psycopg://user:sql-secret@host/db')",
+            True,
+        ),
+        (
+            b"from sqlalchemy import create_engine\n"
+            b"db = create_engine(DATABASE_URL)",
+            False,
+        ),
+        (
+            b"from sqlalchemy import create_engine\n"
+            b"create_engine = custom\ncreate_engine('postgresql://host/db')",
+            False,
+        ),
+        (b"def create_engine(url): pass\ncreate_engine('postgresql://host/db')", False),
+        (
+            b"from sqlalchemy import create_engine\n"
+            b"create_engine('unknown://host/db')",
+            False,
+        ),
+        (
+            b"from sqlalchemy import create_engine\n"
+            b"def f(create_engine): return create_engine('postgresql://host/db')",
+            False,
+        ),
+        (
+            b"from sqlalchemy import create_engine\nfrom other import *\n"
+            b"create_engine('postgresql://host/db')",
+            False,
+        ),
+        (
+            b"from sqlalchemy import create_engine\n"
+            b"from sqlalchemy.engine import make_url\n"
+            b"create_engine(make_url(secret_url).set(drivername='postgresql+psycopg'))",
+            True,
+        ),
+        (
+            b"from sqlalchemy import create_engine\n"
+            b"create_engine(fake_url(secret_url).set(drivername='postgresql+psycopg'))",
+            False,
+        ),
+        (
+            b"from sqlalchemy import create_engine\n"
+            b"from sqlalchemy.engine import make_url\nmake_url = fake\n"
+            b"create_engine(make_url(secret_url).set(drivername='postgresql+psycopg'))",
+            False,
+        ),
+        (
+            b"from sqlalchemy import create_engine\n"
+            b"from sqlalchemy.engine import make_url\n"
+            b"create_engine(make_url().set(drivername='postgresql+psycopg'))",
+            False,
+        ),
+    ],
+)
+def test_sqlalchemy_literal_configuration_is_scoped_and_secret_free(source, expected):
+    result = PythonAstAdapter().parse(
+        ParserRequest(
+            artifact_id=uuid4(), path="backend/db.py", content=source, language="python"
+        )
+    )
+    assert result.success and result.document is not None
+    facts = [
+        item
+        for item in result.document.facts
+        if isinstance(item, ManifestFact)
+        and item.manifest_type == "sqlalchemy_database_configuration"
+    ]
+    assert bool(facts) is expected
+    if facts:
+        assert facts[0].name == "postgresql"
+    assert "sql-secret" not in repr(result.document)
+
+
+def test_sqlalchemy_endpoint_identity_excludes_credentials_and_rejects_ambiguity():
+    source = (
+        b"from sqlalchemy import create_engine\n"
+        b"a = create_engine('postgresql://one:secret1@DB:5432/name')\n"
+        b"b = create_engine('postgresql+psycopg://two:secret2@db/name')\n"
+        b"c = create_engine('postgresql://db/other')\n"
+        b"d = create_engine('postgresql://db/name?token=secret3')\n"
+    )
+    result = PythonAstAdapter().parse(
+        ParserRequest(
+            artifact_id=uuid4(), path="app/db.py", content=source, language="python"
+        )
+    )
+    assert result.success and result.document is not None
+    facts = sorted(
+        (
+            item
+            for item in result.document.facts
+            if isinstance(item, ManifestFact)
+            and item.manifest_type == "sqlalchemy_database_configuration"
+        ),
+        key=lambda item: item.scope or "",
+    )
+    assert len(facts) == 4
+    assert facts[0].version == facts[1].version
+    assert facts[2].version != facts[0].version
+    assert facts[3].version is None
+    assert all(
+        secret not in repr(result.document)
+        for secret in ("secret1", "secret2", "secret3")
+    )
 
 
 def test_python_adapter_valid_source_and_canonical_ranges() -> None:
@@ -952,3 +1342,229 @@ def test_parser_executor_environment_sanitization_flags() -> None:
     assert env["PYTHONNOUSERSITE"] == "1"
     assert "PYTHONPATH" in env
     assert not any("SECRET" in k for k in env)
+
+
+def test_js_persistence_extraction_prisma_elasticsearch_s3_and_reads() -> None:
+    """Verify JS AST extraction detects Prisma/ES/S3 writes and skips reads."""
+    adapter = TreeSitterJsTsAdapter()
+
+    def _parse(path: str, code: bytes) -> list[ManifestFact]:
+        res = adapter.parse(
+            ParserRequest(
+                artifact_id=uuid4(),
+                path=path,
+                language="javascript",
+                content=code,
+            )
+        )
+        assert res.success is True and res.document is not None
+        return [
+            f
+            for f in res.document.facts
+            if isinstance(f, ManifestFact)
+            and f.manifest_type == "persistence_operation"
+            and f.name == "write"
+        ]
+
+    prisma_writes = _parse(
+        "src/orders.js",
+        b"""
+import prisma from '../db/client.js';
+export async function saveOrder(data) {
+  await prisma.order.findMany();
+  await prisma.order.create({ data });
+  await prisma.order.update({ where: { id: 1 }, data });
+  await prisma.$executeRawUnsafe('UPDATE orders SET active = true');
+}
+""",
+    )
+    assert [f.raw_key for f in prisma_writes] == [
+        "create",
+        "update",
+        "$executeRawUnsafe",
+    ]
+
+    es_writes = _parse(
+        "src/search.js",
+        b"""
+import { Client } from '@elastic/elasticsearch';
+const es = new Client({ node: 'http://search:9200' });
+export async function syncSearch(doc) {
+  await es.indices.create({ index: 'items' });
+  await es.search({ index: 'items' });
+  await es.index({ index: 'items', document: doc });
+  await es.bulk({ operations: [] });
+  await es.deleteByQuery({ index: 'items', query: { match_all: {} } });
+}
+""",
+    )
+    assert [f.raw_key for f in es_writes] == ["index", "bulk", "deleteByQuery"]
+
+    s3_writes = _parse(
+        "src/blob.js",
+        b"""
+import {
+  S3Client,
+  PutObjectCommand as PutObj,
+  GetObjectCommand,
+} from '@aws-sdk/client-s3';
+import { Upload } from '@aws-sdk/lib-storage';
+const s3 = new S3Client({});
+export async function storeBlob(params) {
+  await s3.send(new GetObjectCommand(params));
+  await s3.send(new PutObj(params));
+  return new Upload({ client: s3, params });
+}
+""",
+    )
+    assert [f.raw_key for f in s3_writes] == ["PutObjectCommand", "Upload"]
+
+    unbacked = _parse(
+        "src/ui/widget.js",
+        b"""
+export function renderWidget(store) {
+  store.create();
+  store.update();
+  store.delete();
+}
+""",
+    )
+    assert unbacked == []
+
+
+def test_python_sqlalchemy_persistence_extraction_and_false_positive_guard() -> None:
+    """Verify Python AST extraction detects SQLAlchemy writes and skips reads/sets."""
+    adapter = PythonAstAdapter()
+
+    def _parse(path: str, code: bytes) -> list[ManifestFact]:
+        res = adapter.parse(
+            ParserRequest(
+                artifact_id=uuid4(),
+                path=path,
+                language="python",
+                content=code,
+            )
+        )
+        assert res.success is True and res.document is not None
+        return [
+            f
+            for f in res.document.facts
+            if isinstance(f, ManifestFact)
+            and f.manifest_type == "persistence_operation"
+            and f.name == "write"
+        ]
+
+    writes = _parse(
+        "src/repos/order_repo.py",
+        b"""
+from sqlalchemy import delete, insert, select, update
+from sqlalchemy.orm import Session
+
+class OrderRepo:
+    def __init__(self, session: Session) -> None:
+        self._session = session
+
+    def save(self, obj, items) -> None:
+        seen = set()
+        seen.add(obj)
+        self._session.add(obj)
+        self._session.add_all(items)
+        self._session.merge(obj)
+        self._session.execute(insert(obj))
+        stmt = update(obj).values(active=True)
+        self._session.execute(stmt)
+        self._session.execute(delete(obj))
+        self._session.execute(select(obj))
+        self._session.commit()
+""",
+    )
+    assert [f.raw_key for f in writes] == [
+        "add",
+        "add_all",
+        "merge",
+        "execute:insert",
+        "execute:dml",
+        "execute:delete",
+        "commit",
+    ]
+
+    reads_only = _parse(
+        "src/repos/read_repo.py",
+        b"""
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+def list_items(session: Session):
+    seen = set()
+    seen.add("x")
+    return session.execute(select(1)).scalars().all()
+""",
+    )
+    assert reads_only == []
+
+
+def test_python_neo4j_cypher_and_elasticsearch_write_vs_read_extraction() -> None:
+    """Verify Neo4j Cypher writes/reads and Elasticsearch _call writes/reads."""
+    adapter = PythonAstAdapter()
+
+    def _parse(path: str, code: bytes) -> list[ManifestFact]:
+        res = adapter.parse(
+            ParserRequest(
+                artifact_id=uuid4(),
+                path=path,
+                language="python",
+                content=code,
+            )
+        )
+        assert res.success is True and res.document is not None
+        return [
+            f
+            for f in res.document.facts
+            if isinstance(f, ManifestFact)
+            and f.manifest_type == "persistence_operation"
+            and f.name == "write"
+        ]
+
+    neo4j_writes = _parse(
+        "src/graph/projection_store.py",
+        b"""
+from neo4j import Transaction
+
+_UPSERT_NODE = "MERGE (n:Node {id: $id}) SET n.name = $name"
+_READ_NODE = "MATCH (n:Node {id: $id}) RETURN n"
+
+def sync_graph(tx: Transaction) -> None:
+    tx.run(_READ_NODE, id="1")
+    tx.run(_UPSERT_NODE, id="1", name="a")
+    tx.run("MATCH (n:Node) DELETE n")
+""",
+    )
+    assert [f.raw_key for f in neo4j_writes] == ["cypher:write", "cypher:write"]
+
+    neo4j_reads = _parse(
+        "src/graph/query_repository.py",
+        b"""
+from neo4j import Transaction
+
+_FIND_NODE = "MATCH (n:Node {id: $id}) RETURN n"
+
+def get_node(tx: Transaction):
+    return tx.run(_FIND_NODE, id="1")
+""",
+    )
+    assert neo4j_reads == []
+
+    es_writes = _parse(
+        "src/search/es_backend.py",
+        b"""
+from elasticsearch import Elasticsearch
+
+class SearchAdapter:
+    def run_ops(self, client: Elasticsearch) -> None:
+        self._call(client, "search", query={})
+        self._call(client, "bulk", operations=[])
+        client.index(index="docs", document={})
+        client.indices.delete(index="docs")
+""",
+    )
+    assert [f.raw_key for f in es_writes] == ["es:bulk", "index"]

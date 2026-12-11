@@ -149,6 +149,7 @@ class ArchitecturePublicationRepository(ABC):
         offset: int,
         kind: str | None = None,
         status: str | None = None,
+        search: str | None = None,
     ) -> ArchitecturePage[ArchitectureEntity]:
         raise NotImplementedError
 

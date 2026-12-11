@@ -32,6 +32,7 @@ from backend.platform.analysis.syntax.model import (
     ExportKind,
     ImportFact,
     ImportKind,
+    ManifestFact,
     ParseStatus,
     ReferenceFact,
     ReferenceKind,
@@ -80,7 +81,7 @@ class TreeSitterJsTsAdapter(ParserAdapter):
     """Parse JS-family source once and emit only parser-neutral F2 facts."""
 
     adapter_id = "tree-sitter-javascript-typescript"
-    adapter_version = "0.25.2"
+    adapter_version = "0.25.6"
     supported_languages = ("javascript", "typescript", "jsx", "tsx")
 
     def __init__(self) -> None:
@@ -419,8 +420,63 @@ class TreeSitterJsTsAdapter(ParserAdapter):
                             )
                         )
                         self._add_route_hint(framework_hints, fact_key, name, node)
+                        self._add_route_prefix(
+                            accumulator, request.path, name, node, rng
+                        )
+                        if fact_key not in framework_hints:
+                            self._add_http_client_call(
+                                accumulator, request.path, name, node, rng
+                            )
+                        self._add_persistence_operation(
+                            accumulator, request.path, name, rng
+                        )
                     self._add_commonjs_import(
                         accumulator, request.path, node, container_key
+                    )
+
+                if node.type in (
+                    "variable_declarator",
+                    "assignment_expression",
+                    "pair",
+                ):
+                    val_node = node.child_by_field_name(
+                        "value"
+                    ) or node.child_by_field_name("right")
+                    if val_node is not None and val_node.type in (
+                        "template_string",
+                        "string",
+                    ):
+                        extracted = self._extract_safe_api_path(val_node)
+                        if extracted is not None:
+                            api_path, host_hash = extracted
+                            if (
+                                val_node.type == "template_string"
+                                or host_hash is not None
+                                or api_path.startswith("/api/")
+                            ):
+                                rng = self._range(val_node)
+                                accumulator.add(
+                                    ManifestFact(
+                                        fact_key=build_fact_key(
+                                            request.path,
+                                            "http_client_call",
+                                            f"url:{api_path}",
+                                            rng,
+                                        ),
+                                        manifest_type="http_client_call",
+                                        name=api_path,
+                                        version=host_hash,
+                                        scope="url_template",
+                                        is_dev=False,
+                                        raw_key=api_path,
+                                        range=rng,
+                                    )
+                                )
+
+                elif node.type == "new_expression":
+                    self._add_elasticsearch_config(accumulator, request.path, node)
+                    self._add_persistence_new_expression(
+                        accumulator, request.path, node
                     )
 
                 elif node.type == "member_expression":
@@ -463,7 +519,7 @@ class TreeSitterJsTsAdapter(ParserAdapter):
                             )
                         )
 
-                elif node.type == "assignment_expression":
+                if node.type == "assignment_expression":
                     self._add_commonjs_export(accumulator, request.path, node)
 
                 for child in reversed(node.named_children):
@@ -606,6 +662,386 @@ class TreeSitterJsTsAdapter(ParserAdapter):
                     "path": path,
                     "mount_target": mounted,
                 }
+
+    @classmethod
+    def _extract_safe_api_path(cls, arg: Node | None) -> tuple[str, str | None] | None:
+        """Extract a normalized API path and optional host:port hash."""
+        from urllib.parse import urlsplit
+
+        if arg is None:
+            return None
+        raw: str | None = None
+        if arg.type == "string":
+            raw = cls._string_value(arg)
+        elif arg.type == "template_string":
+            parts: list[str] = []
+            for child in arg.children:
+                if child.type == "string_fragment":
+                    parts.append(cls._text(child))
+                elif child.type == "template_substitution":
+                    parts.append("{param}")
+            raw = "".join(parts)
+        if not raw or len(raw) > 512:
+            return None
+        host_hash: str | None = None
+        if raw.startswith(("http://", "https://")):
+            try:
+                parsed = urlsplit(raw)
+            except ValueError:
+                return None
+            if parsed.username or parsed.password or not parsed.hostname:
+                return None
+            try:
+                port = parsed.port
+            except ValueError:
+                port = None
+            if port:
+                host_hash = (
+                    "sha256:"
+                    + hashlib.sha256(
+                        f"{parsed.hostname.lower()}:{port}".encode()
+                    ).hexdigest()
+                )
+            path_part = parsed.path
+        elif raw.startswith("{param}/"):
+            path_part = "/" + raw[len("{param}/") :]
+        elif raw.startswith("/"):
+            path_part = raw.split("?", 1)[0].split("#", 1)[0]
+        else:
+            return None
+        if not path_part.startswith("/") or len(path_part) < 2:
+            return None
+        if not re.fullmatch(r"/[A-Za-z0-9_./:{}-]+", path_part):
+            return None
+        return path_part, host_hash
+
+    @classmethod
+    def _add_http_client_call(
+        cls,
+        accumulator: FactAccumulator,
+        path: str,
+        callee: str,
+        call: Node,
+        rng: SourceRange,
+    ) -> None:
+        lower = callee.lower()
+        is_client = (
+            lower in {"fetch", "globalthis.fetch", "this.fetch", "apirequest", "axios"}
+            or lower.endswith((".fetch", ".request"))
+            or any(
+                tok in lower
+                for tok in ("apiclient", "apirequest", "axios.", "httpclient")
+            )
+        )
+        arguments = call.child_by_field_name("arguments")
+        first = (
+            arguments.named_children[0]
+            if arguments and arguments.named_children
+            else None
+        )
+        extracted = cls._extract_safe_api_path(first)
+        if extracted is None:
+            return
+        api_path, host_hash = extracted
+        # Require either an explicit HTTP client callee or an /api/ path prefix
+        # so route registration calls (app.get('/users', ...)) are not misread.
+        if not is_client and not api_path.startswith("/api/"):
+            return
+        accumulator.add(
+            ManifestFact(
+                fact_key=build_fact_key(
+                    path, "http_client_call", f"{callee}:{api_path}", rng
+                ),
+                manifest_type="http_client_call",
+                name=api_path,
+                version=host_hash,
+                scope=callee,
+                is_dev=False,
+                raw_key=api_path,
+                range=rng,
+            )
+        )
+
+    @classmethod
+    def _add_route_prefix(
+        cls,
+        accumulator: FactAccumulator,
+        path: str,
+        callee: str,
+        call: Node,
+        rng: SourceRange,
+    ) -> None:
+        if not callee.endswith(".use"):
+            return
+        arguments = call.child_by_field_name("arguments")
+        if arguments is None or not arguments.named_children:
+            return
+        first = arguments.named_children[0]
+        if first.type != "string":
+            return
+        prefix = cls._string_value(first)
+        if not prefix or not prefix.startswith("/") or len(prefix) < 2:
+            return
+        if not re.fullmatch(r"/[A-Za-z0-9_./:{}-]+", prefix):
+            return
+        accumulator.add(
+            ManifestFact(
+                fact_key=build_fact_key(
+                    path, "api_route_prefix", f"{callee}:{prefix}", rng
+                ),
+                manifest_type="api_route_prefix",
+                name=prefix,
+                version=None,
+                scope=callee,
+                is_dev=False,
+                raw_key=prefix,
+                range=rng,
+            )
+        )
+
+    @classmethod
+    def _add_persistence_operation(
+        cls,
+        accumulator: FactAccumulator,
+        path: str,
+        name: str,
+        rng: SourceRange,
+    ) -> None:
+        if "." not in name:
+            return
+        if ".indices." in name:
+            return
+        method = name.rsplit(".", 1)[-1]
+        db_write_methods = {
+            "create",
+            "createMany",
+            "update",
+            "updateMany",
+            "upsert",
+            "delete",
+            "deleteMany",
+            "deleteByQuery",
+            "$executeRaw",
+            "$executeRawUnsafe",
+            "save",
+            "findOneAndUpdate",
+            "insertOne",
+            "insertMany",
+            "index",
+            "bulk",
+        }
+        storage_write_methods = {
+            "upload",
+            "putObject",
+            "deleteObject",
+            "deleteObjects",
+            "copyObject",
+            "createMultipartUpload",
+            "uploadPart",
+            "completeMultipartUpload",
+        }
+        if method not in db_write_methods and method not in storage_write_methods:
+            return
+        if method in storage_write_methods:
+            has_client_import = any(
+                isinstance(f, ImportFact)
+                and any(
+                    tok in f.source_module.lower()
+                    for tok in ("@aws-sdk/client-s3", "@aws-sdk/lib-storage", "aws-sdk")
+                )
+                for f in accumulator.facts
+            )
+        else:
+            has_client_import = any(
+                isinstance(f, ImportFact)
+                and (
+                    any(
+                        tok in f.source_module.lower()
+                        for tok in (
+                            "prisma",
+                            "mongoose",
+                            "elastic",
+                            "sequelize",
+                            "typeorm",
+                            "mongodb",
+                            "pg",
+                            "mysql",
+                        )
+                    )
+                    or (
+                        isinstance(f.local_alias, str)
+                        and f.local_alias.lower() in {"prisma", "prismaclient"}
+                        and name.split(".", 1)[0] == f.local_alias
+                    )
+                )
+                for f in accumulator.facts
+            )
+        if not has_client_import:
+            return
+        accumulator.add(
+            ManifestFact(
+                fact_key=build_fact_key(
+                    path, "persistence_operation", f"{name}:write", rng
+                ),
+                manifest_type="persistence_operation",
+                name="write",
+                version=None,
+                scope=name,
+                is_dev=False,
+                raw_key=method,
+                range=rng,
+            )
+        )
+
+    @classmethod
+    def _add_persistence_new_expression(
+        cls,
+        accumulator: FactAccumulator,
+        path: str,
+        node: Node,
+    ) -> None:
+        ctor = node.child_by_field_name("constructor")
+        ctor_name = cls._text(ctor)
+        if not ctor_name:
+            return
+        base_name = ctor_name.rsplit(".", 1)[-1]
+        s3_write_commands = {
+            "PutObjectCommand",
+            "DeleteObjectCommand",
+            "DeleteObjectsCommand",
+            "CopyObjectCommand",
+            "CreateMultipartUploadCommand",
+            "UploadPartCommand",
+            "CompleteMultipartUploadCommand",
+            "Upload",
+        }
+        matched_command: str | None = None
+        for f in accumulator.facts:
+            if not isinstance(f, ImportFact):
+                continue
+            mod = f.source_module.lower()
+            if not any(
+                tok in mod
+                for tok in ("@aws-sdk/client-s3", "@aws-sdk/lib-storage", "aws-sdk")
+            ):
+                continue
+            local_name = f.local_alias or f.imported_name
+            if f.imported_name in s3_write_commands and (
+                local_name == ctor_name or local_name == base_name
+            ):
+                matched_command = f.imported_name
+                break
+            if base_name in s3_write_commands and f.kind in {
+                ImportKind.ALL,
+                ImportKind.SIDE_EFFECT,
+            }:
+                matched_command = base_name
+                break
+        if matched_command is None:
+            return
+        rng = cls._range(ctor or node)
+        accumulator.add(
+            ManifestFact(
+                fact_key=build_fact_key(
+                    path, "persistence_operation", f"new:{ctor_name}:write", rng
+                ),
+                manifest_type="persistence_operation",
+                name="write",
+                version=None,
+                scope=ctor_name,
+                is_dev=False,
+                raw_key=matched_command,
+                range=rng,
+            )
+        )
+
+    @classmethod
+    def _add_elasticsearch_config(
+        cls,
+        accumulator: FactAccumulator,
+        path: str,
+        node: Node,
+    ) -> None:
+        import json as _json
+        from urllib.parse import urlsplit
+
+        ctor = cls._text(node.child_by_field_name("constructor"))
+        if ctor not in {"Client", "Elasticsearch.Client", "elasticsearch.Client"}:
+            return
+        if not any(
+            isinstance(f, ImportFact) and "elasticsearch" in f.source_module.lower()
+            for f in accumulator.facts
+        ):
+            return
+        arguments = node.child_by_field_name("arguments")
+        if arguments is None or not arguments.named_children:
+            return
+        opts = arguments.named_children[0]
+        if opts.type != "object":
+            return
+        url_str: str | None = None
+        env_var: str | None = None
+        for pair in opts.named_children:
+            if pair.type != "pair":
+                continue
+            key_node = pair.child_by_field_name("key")
+            val_node = pair.child_by_field_name("value")
+            if key_node is None or val_node is None:
+                continue
+            key_name = cls._string_value(key_node) or cls._text(key_node)
+            if key_name not in {"node", "nodes"}:
+                continue
+            if val_node.type == "string":
+                url_str = cls._string_value(val_node)
+            elif val_node.type == "binary_expression":
+                left = val_node.child_by_field_name("left")
+                right = val_node.child_by_field_name("right")
+                if left is not None:
+                    left_txt = cls._text(left)
+                    if left_txt.startswith("process.env."):
+                        cand_env = left_txt[len("process.env.") :]
+                        if re.fullmatch(r"[A-Z0-9_]{2,64}", cand_env):
+                            env_var = cand_env
+                if right is not None and right.type == "string":
+                    url_str = cls._string_value(right)
+        if not url_str or not url_str.startswith(("http://", "https://")):
+            return
+        try:
+            parsed = urlsplit(url_str)
+        except ValueError:
+            return
+        if not parsed.hostname:
+            return
+        host_lower = parsed.hostname.lower()
+        descriptor: dict[str, object] = {
+            "h": "sha256:" + hashlib.sha256(host_lower.encode("utf-8")).hexdigest(),
+            "scheme": parsed.scheme.lower(),
+        }
+        if host_lower in {"localhost", "127.0.0.1", "::1"}:
+            descriptor["local"] = True
+        if parsed.port is not None:
+            descriptor["p"] = parsed.port
+        if env_var:
+            descriptor["env"] = env_var
+        encoded = _json.dumps(descriptor, sort_keys=True, separators=(",", ":"))
+        rng = cls._range(node)
+        accumulator.add(
+            ManifestFact(
+                fact_key=build_fact_key(
+                    path,
+                    "elasticsearch_database_configuration",
+                    f"elasticsearch:{descriptor['h']}",
+                    rng,
+                ),
+                manifest_type="elasticsearch_database_configuration",
+                name="elasticsearch",
+                version=encoded,
+                scope="Client.node",
+                is_dev=False,
+                raw_key="elasticsearch_database_configuration",
+                range=rng,
+            )
+        )
 
     def _add_import_facts(
         self, accumulator: FactAccumulator, path: str, node: Node

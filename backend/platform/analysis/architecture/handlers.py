@@ -210,7 +210,10 @@ def _failure(
     diagnostic_id: UUID | None = None,
 ) -> StageExecutionResult:
     """Persist a safe shared diagnostic and return a deterministic failure."""
-    logger.warning("M4 stage %s failed with %s", stage_name, code)
+    detail = (
+        str(exc) if isinstance(exc, ArchitectureValidationError) else type(exc).__name__
+    )
+    logger.warning("M4 stage %s failed with %s (%s)", stage_name, code, detail)
     message = "Architecture analysis could not produce a valid canonical model."
     context.record_diagnostic(
         AnalysisDiagnostic(

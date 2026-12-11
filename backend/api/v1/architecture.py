@@ -73,6 +73,7 @@ def list_architecture_entities(
     offset: Annotated[int, Query(ge=0)] = 0,
     kind: str | None = None,
     entity_status: Annotated[str | None, Query(alias="status")] = None,
+    search: str | None = None,
 ) -> ArchitectureCollectionResponse:
     _authorize(context, project_id)
     return service.list_entities(
@@ -82,6 +83,7 @@ def list_architecture_entities(
         offset=offset,
         kind=kind,
         status=entity_status,
+        search=search,
     )
 
 
