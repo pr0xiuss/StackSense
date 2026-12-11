@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
-from collections import defaultdict
+from collections import defaultdict, deque
 from dataclasses import dataclass, replace
 from pathlib import PurePosixPath
 from typing import Any, Protocol
@@ -387,6 +389,7 @@ class IdentityResolutionService:
             if isinstance(item.metadata.get("application_namespace"), str)
         }
         default_scope = next(iter(root_scopes)) if len(root_scopes) == 1 else None
+        persistence_db_paths = _derive_persistence_db_paths(document, evidence_by_key)
         for source in document.entities:
             effective_source = scope_index.with_resolved_route_path(source)
             explicit_framework = effective_source.framework
@@ -400,6 +403,7 @@ class IdentityResolutionService:
                 evidence_by_key,
                 resolved_framework=resolved_framework,
                 route_paths=scope_index.route_paths,
+                persistence_db_paths=persistence_db_paths,
             )
             if backend_role is not None:
                 role, rule_id, signals, display_name = backend_role
@@ -485,6 +489,32 @@ class IdentityResolutionService:
                     },
                 )
             )
+        existing_actor_qnames = {
+            c.metadata.get("qualified_name")
+            for c in candidates
+            if c.kind
+            in {
+                ArchitectureEntityKind.WORKER,
+                ArchitectureEntityKind.SERVICE,
+                ArchitectureEntityKind.COMPONENT,
+            }
+            and c.metadata.get("promotion_rule_id")
+            != "m4.worker.celery_task_consumer.v1"
+            and isinstance(c.metadata.get("qualified_name"), str)
+        }
+        candidates = [
+            c
+            for c in candidates
+            if not (
+                c.metadata.get("promotion_rule_id")
+                == "m4.worker.celery_task_consumer.v1"
+                and c.metadata.get("qualified_name") in existing_actor_qnames
+            )
+        ]
+        referenced_ev_ids = {eid for c in candidates for eid in c.evidence_ids}
+        used_evidence = {
+            k: v for k, v in used_evidence.items() if k in referenced_ev_ids
+        }
         resolved, conflicts = self._merge_and_disambiguate(candidates)
         resolved = self._apply_exact_history(document, resolved)
         return ResolvedArchitectureInput(
@@ -650,12 +680,107 @@ _ROUTE_DECORATOR_SUFFIXES = frozenset(
 )
 
 
+_DB_CLIENT_IMPORT_TOKENS = frozenset(
+    {
+        "@prisma/client",
+        "prisma",
+        "@elastic/elasticsearch",
+        "elasticsearch",
+        "neo4j",
+        "mongoose",
+        "sequelize",
+        "typeorm",
+        "mongodb",
+        "pg",
+        "mysql",
+        "mysql2",
+        "sqlalchemy",
+        "pymongo",
+        "motor",
+        "psycopg",
+        "psycopg2",
+        "asyncpg",
+    }
+)
+_DB_CONFIG_MANIFEST_TYPES = frozenset(
+    {
+        "elasticsearch_database_configuration",
+        "sqlalchemy_database_configuration",
+        "sqlalchemy_settings_reference",
+        "mongodb_database_configuration",
+        "neo4j_database_configuration",
+        "postgres_database_configuration",
+        "mysql_database_configuration",
+    }
+)
+
+
+def _derive_persistence_db_paths(
+    document: IRDocument,
+    evidence_by_key: dict[str, IREvidence],
+) -> frozenset[str]:
+    """Identify module paths with evidence-backed DB persistence responsibility."""
+    write_paths: set[str] = set()
+    db_client_paths: set[str] = set()
+    for ev in document.evidence:
+        if ev.source_record_type == "manifest_fact":
+            mtype = ev.metadata.get("manifest_type")
+            if mtype == "persistence_operation" and ev.metadata.get("name") == "write":
+                write_paths.add(ev.path)
+            elif mtype in _DB_CONFIG_MANIFEST_TYPES:
+                db_client_paths.add(ev.path)
+        elif ev.source_record_type == "import_fact":
+            src_mod = str(ev.metadata.get("source_module") or "").casefold()
+            if (
+                src_mod in _DB_CLIENT_IMPORT_TOKENS
+                or "elasticsearch" in src_mod.split(".")
+                or any(
+                    src_mod.startswith(f"{tok}/") or src_mod.startswith(f"{tok}.")
+                    for tok in _DB_CLIENT_IMPORT_TOKENS
+                )
+            ):
+                db_client_paths.add(ev.path)
+
+    # A module that directly performs database writes and uses a DB client is a
+    # data_repository. A module that instantiates/exports a DB client and is
+    # imported by a persistence-writing module in the same repo also qualifies.
+    result = set(write_paths & db_client_paths)
+    if write_paths and db_client_paths:
+        module_paths_by_stem: dict[str, set[str]] = defaultdict(set)
+        for p in db_client_paths:
+            stem = PurePosixPath(p).with_suffix("").as_posix()
+            module_paths_by_stem[stem].add(p)
+        for ev in document.evidence:
+            if ev.source_record_type != "import_fact" or ev.path not in write_paths:
+                continue
+            src_mod = str(ev.metadata.get("source_module") or "")
+            if not src_mod.startswith("."):
+                continue
+            parent = PurePosixPath(ev.path).parent
+            joined = PurePosixPath(
+                posixpath_normpath(f"{parent.as_posix()}/{src_mod}")
+                if parent.as_posix() != "."
+                else src_mod
+            )
+            stem = joined.with_suffix("").as_posix().lstrip("./")
+            for candidate in module_paths_by_stem.get(stem, ()):
+                result.add(candidate)
+    return frozenset(result)
+
+
+def posixpath_normpath(value: str) -> str:
+    from posixpath import normpath
+
+    return normpath(value)
+
+
 def _derive_backend_architectural_role(
     entity: IREntity,
     evidence_by_key: dict[str, IREvidence],
     *,
     resolved_framework: str | None,
     route_paths: frozenset[str] = frozenset(),
+    persistence_db_paths: frozenset[str] = frozenset(),
 ) -> tuple[str, str, tuple[str, ...], str] | None:
     """Derive a conservative backend boundary without changing frozen F3.
 
@@ -695,6 +820,10 @@ def _derive_backend_architectural_role(
             role = "controller"
             signals.append("framework_route_module")
             rule_id = "m4.component.backend_route_module.v1"
+        elif path in persistence_db_paths:
+            role = "data_repository"
+            signals.append("persistence_evidence")
+            rule_id = "m4.component.backend_persistence_role.v1"
     else:
         # The module is the boundary when its file/directory already declares
         # a role; do not duplicate it as one entity per class or function.
@@ -846,6 +975,7 @@ def _evidence_metadata(source: IREvidence) -> dict[str, Any]:
         "declaration_fact": {"declaration_kind", "modifiers", "decorators"},
         "import_fact": {
             "source_module",
+            "relative_level",
             "imported_name",
             "local_alias",
             "is_type_only",
@@ -1299,6 +1429,7 @@ _DATABASE_DEPENDENCIES: dict[str, tuple[str, str]] = {
     "mongodb": ("mongodb", "MongoDB"),
     "mongoose": ("mongodb", "MongoDB"),
     "motor": ("mongodb", "MongoDB"),
+    "neo4j": ("neo4j", "Neo4j"),
     "mysql": ("mysql", "MySQL"),
     "mysql2": ("mysql", "MySQL"),
     "pg": ("postgresql", "PostgreSQL"),
@@ -1307,11 +1438,219 @@ _DATABASE_DEPENDENCIES: dict[str, tuple[str, str]] = {
     "psycopg2": ("postgresql", "PostgreSQL"),
     "pymongo": ("mongodb", "MongoDB"),
     "pymysql": ("mysql", "MySQL"),
+    "redis": ("redis", "Redis"),
 }
 
 _EXTERNAL_SERVICE_DEPENDENCIES: dict[str, tuple[str, str]] = {
     "@aws-sdk/client-s3": ("amazon-s3", "Amazon S3"),
 }
+
+_DEPLOYMENT_SERVICES = {
+    "postgresql": (ArchitectureEntityKind.DATABASE, "PostgreSQL"),
+    "mongodb": (ArchitectureEntityKind.DATABASE, "MongoDB"),
+    "neo4j": (ArchitectureEntityKind.DATABASE, "Neo4j"),
+    "mysql": (ArchitectureEntityKind.DATABASE, "MySQL"),
+    "mariadb": (ArchitectureEntityKind.DATABASE, "MariaDB"),
+    "rabbitmq": (ArchitectureEntityKind.MESSAGE_BROKER, "RabbitMQ"),
+    "redis": (ArchitectureEntityKind.DATABASE, "Redis"),
+    "elasticsearch": (ArchitectureEntityKind.DATABASE, "Elasticsearch"),
+}
+
+_CONFIGURATION_DATABASES = {
+    "postgresql": "PostgreSQL",
+    "mysql": "MySQL",
+    "sqlite": "SQLite",
+    "oracle": "Oracle",
+    "neo4j": "Neo4j",
+    "elasticsearch": "Elasticsearch",
+}
+
+
+def _manifest_applies_to_source(evidence: IREvidence, source_path: str) -> bool:
+    manifest_path = _normalized_source_path(evidence.path)
+    if manifest_path is None:
+        return False
+    manifest_root = str(PurePosixPath(manifest_path).parent)
+    return manifest_root == "." or _path_is_within(source_path, manifest_root)
+
+
+def _import_scope_evidence(
+    evidence: tuple[IREvidence, ...], scope_index: _ApplicationScopeIndex
+) -> dict[str, tuple[str, tuple[str, ...]]]:
+    """Resolve unique Python module ownership through recorded absolute imports.
+
+    The result is static reachability, not proof that a call executed. Older
+    IR without import levels, ambiguous modules and shared imports are omitted.
+    """
+    paths = {
+        path
+        for item in evidence
+        if (path := _normalized_source_path(item.path)) is not None
+        and path.endswith(".py")
+        and _is_application_scope_path(path)
+    }
+    modules: dict[str, set[str]] = defaultdict(set)
+    for path in paths:
+        module = path[:-3].replace("/", ".")
+        if module.endswith(".__init__"):
+            module = module[: -len(".__init__")]
+        modules[module].add(path)
+    edges: dict[str, list[tuple[str, str]]] = defaultdict(list)
+    for item in evidence:
+        source = _normalized_source_path(item.path)
+        source_module = item.metadata.get("source_module")
+        if (
+            item.source_record_type != "import_fact"
+            or source not in paths
+            or item.metadata.get("relative_level") != 0
+            or item.metadata.get("is_type_only") is True
+            or not isinstance(source_module, str)
+            or len(modules.get(source_module, ())) != 1
+        ):
+            continue
+        target = next(iter(modules[source_module]))
+        edges[source].append((target, item.evidence_key))
+    for targets in edges.values():
+        targets.sort()
+    reached: dict[str, dict[str, tuple[str, ...]]] = defaultdict(dict)
+    queue: deque[tuple[str, str]] = deque()
+    for path in sorted(paths):
+        scope = scope_index.scope_for_path(path)
+        if scope is not None:
+            reached[path][scope] = ()
+            queue.append((path, scope))
+    while queue:
+        path, scope = queue.popleft()
+        chain = reached[path][scope]
+        for target, evidence_key in edges.get(path, ()):
+            if scope not in reached[target]:
+                reached[target][scope] = (*chain, evidence_key)
+                queue.append((target, scope))
+    return {
+        path: next(iter(scopes.items()))
+        for path, scopes in reached.items()
+        if len(scopes) == 1 and next(iter(scopes.values()))
+    }
+
+
+def _hash_identifier(value: str) -> str:
+    return "sha256:" + hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def _parse_safe_json(value: object) -> dict[str, Any] | None:
+    if not isinstance(value, str) or not value.startswith("{"):
+        return None
+    try:
+        parsed = json.loads(value)
+    except ValueError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+@dataclass(frozen=True)
+class _DeploymentRecord:
+    evidence: IREvidence
+    engine: str
+    service: str
+    host_hashes: frozenset[str]
+    host_ports: frozenset[int]
+    db_hash: str | None
+    is_compose: bool
+
+
+@dataclass(frozen=True)
+class _EndpointCandidateInput:
+    engine: str
+    alias: str
+    path: str
+    scope: str | None
+    desc: dict[str, Any] | None
+    legacy_fingerprint: str | None
+    evidence_ids: tuple[str, ...]
+    promotion_rule_id: str
+    is_settings_default: bool = False
+
+
+@dataclass(frozen=True)
+class _BrokerCandidateInput:
+    protocol: str
+    alias: str
+    caller_path: str
+    scope: str | None
+    desc: dict[str, Any] | None
+    evidence_ids: tuple[str, ...]
+    promotion_rule_id: str
+    is_settings_default: bool = False
+
+
+def _build_deployment_records(
+    deployments: list[IREvidence],
+) -> tuple[
+    list[_DeploymentRecord],
+    dict[tuple[str, str], list[_DeploymentRecord]],
+    dict[tuple[str, int], list[_DeploymentRecord]],
+]:
+    records: list[_DeploymentRecord] = []
+    by_engine_host: dict[tuple[str, str], list[_DeploymentRecord]] = defaultdict(list)
+    by_engine_port: dict[tuple[str, int], list[_DeploymentRecord]] = defaultdict(list)
+    for ev in sorted(deployments, key=lambda item: item.evidence_key):
+        engine = ev.metadata.get("name")
+        service = ev.metadata.get("scope")
+        if (
+            not isinstance(engine, str)
+            or engine not in _DEPLOYMENT_SERVICES
+            or not isinstance(service, str)
+        ):
+            continue
+        meta = _parse_safe_json(ev.metadata.get("version")) or {}
+        hosts = {item for item in meta.get("hosts", ()) if isinstance(item, str)}
+        if "/" not in service:
+            hosts.add(_hash_identifier(service.lower()))
+        ports: set[int] = set()
+        for pair in meta.get("ports", ()):
+            if isinstance(pair, list) and len(pair) == 2 and isinstance(pair[0], int):
+                ports.add(pair[0])
+        db_hash = meta.get("db") if isinstance(meta.get("db"), str) else None
+        is_compose = ev.metadata.get("manifest_type") == "compose_service"
+        rec = _DeploymentRecord(
+            evidence=ev,
+            engine=engine,
+            service=service,
+            host_hashes=frozenset(hosts),
+            host_ports=frozenset(ports),
+            db_hash=db_hash,
+            is_compose=is_compose,
+        )
+        records.append(rec)
+        if is_compose:
+            for host_hash in rec.host_hashes:
+                by_engine_host[(engine, host_hash)].append(rec)
+            for host_port in rec.host_ports:
+                by_engine_port[(engine, host_port)].append(rec)
+    return records, by_engine_host, by_engine_port
+
+
+def _match_compose_deployments(
+    engine: str,
+    desc: dict[str, Any] | None,
+    scope: str | None,
+    by_engine_host: dict[tuple[str, str], list[_DeploymentRecord]],
+    by_engine_port: dict[tuple[str, int], list[_DeploymentRecord]],
+    compose_app_scopes: set[str],
+) -> list[_DeploymentRecord]:
+    if desc is None:
+        return []
+    if not desc.get("local"):
+        host_hash = desc.get("h")
+        if isinstance(host_hash, str):
+            return by_engine_host.get((engine, host_hash), [])
+        return []
+    if scope is not None and scope in compose_app_scopes:
+        return []
+    host_port = desc.get("p")
+    if isinstance(host_port, int):
+        return by_engine_port.get((engine, host_port), [])
+    return []
 
 
 def _dependency_candidates(
@@ -1319,11 +1658,125 @@ def _dependency_candidates(
     evidence_by_key: dict[str, IREvidence],
     scope_index: _ApplicationScopeIndex,
 ) -> tuple[ArchitectureEntity, ...]:
-    """Promote manifest-declared dependencies that source actually imports."""
+    """Promote manifest-declared dependencies, configs and deployments."""
     manifests: dict[str, list[IREvidence]] = defaultdict(list)
+    deployments: list[IREvidence] = []
+    configurations: list[IREvidence] = []
+    db_endpoint_details: dict[tuple[str, str], dict[str, Any]] = {}
+    broker_configurations: list[IREvidence] = []
+    broker_defaults: list[IREvidence] = []
+    broker_endpoints: dict[tuple[str, str], dict[str, Any]] = {}
+    broker_references: list[IREvidence] = []
+    neo4j_defaults: list[IREvidence] = []
+    neo4j_references: list[IREvidence] = []
+    database_defaults: list[IREvidence] = []
+    sqlalchemy_references: list[IREvidence] = []
+    prisma_datasources: list[IREvidence] = []
+    compose_depends_on: list[IREvidence] = []
+    django_settings_refs: list[IREvidence] = []
+    celery_task_defs: list[IREvidence] = []
+    celery_task_dispatches: list[IREvidence] = []
+    celery_queue_routes: list[IREvidence] = []
+    active_db_usage_paths: set[str] = set()
+    settings_env_fields: dict[tuple[str, str, str], list[tuple[str, IREvidence]]] = (
+        defaultdict(list)
+    )
+    compose_env_by_var: dict[str, list[tuple[str, dict[str, Any], IREvidence]]] = (
+        defaultdict(list)
+    )
     imports: list[tuple[str, IREvidence]] = []
+    references_by_binding: dict[tuple[str, str], list[IREvidence]] = defaultdict(list)
     for evidence in evidence_by_key.values():
         if evidence.source_record_type == "manifest_fact":
+            mtype = evidence.metadata.get("manifest_type")
+            if mtype == "compose_env_endpoint":
+                scope_key = evidence.metadata.get("scope")
+                eng = evidence.metadata.get("name")
+                parsed = _parse_safe_json(evidence.metadata.get("version"))
+                if (
+                    isinstance(scope_key, str)
+                    and ":" in scope_key
+                    and isinstance(eng, str)
+                    and parsed is not None
+                ):
+                    env_var = scope_key.split(":", 1)[1].upper()
+                    compose_env_by_var[env_var].append((eng, parsed, evidence))
+                continue
+            if mtype == "settings_env_field":
+                cls_or_prov = evidence.metadata.get("scope")
+                attr = evidence.metadata.get("version")
+                raw_env_var = evidence.metadata.get("name")
+                if (
+                    isinstance(cls_or_prov, str)
+                    and isinstance(attr, str)
+                    and isinstance(raw_env_var, str)
+                ):
+                    settings_env_fields[(evidence.path, cls_or_prov, attr)].append(
+                        (raw_env_var.upper(), evidence)
+                    )
+                continue
+            if mtype == "settings_broker_default":
+                broker_defaults.append(evidence)
+                continue
+            if mtype == "settings_broker_endpoint":
+                scope_key = evidence.metadata.get("scope")
+                parsed = _parse_safe_json(evidence.metadata.get("version"))
+                if isinstance(scope_key, str) and parsed is not None:
+                    broker_endpoints[(evidence.path, scope_key)] = parsed
+                continue
+            if mtype == "celery_broker_settings_reference":
+                broker_references.append(evidence)
+                continue
+            if mtype == "celery_broker_configuration":
+                broker_configurations.append(evidence)
+                continue
+            if mtype == "database_endpoint_details":
+                scope_key = evidence.metadata.get("scope")
+                parsed = _parse_safe_json(evidence.metadata.get("version"))
+                if isinstance(scope_key, str) and parsed is not None:
+                    db_endpoint_details[(evidence.path, scope_key)] = parsed
+                continue
+            if mtype == "settings_neo4j_default":
+                neo4j_defaults.append(evidence)
+                continue
+            if mtype == "neo4j_settings_reference":
+                neo4j_references.append(evidence)
+                continue
+            if mtype == "settings_database_default":
+                database_defaults.append(evidence)
+                continue
+            if mtype == "sqlalchemy_settings_reference":
+                sqlalchemy_references.append(evidence)
+                continue
+            if mtype == "prisma_datasource":
+                prisma_datasources.append(evidence)
+                continue
+            if mtype == "compose_depends_on":
+                compose_depends_on.append(evidence)
+                continue
+            if mtype == "django_settings_module":
+                django_settings_refs.append(evidence)
+                continue
+            if mtype == "celery_task_definition":
+                celery_task_defs.append(evidence)
+                continue
+            if mtype == "celery_task_dispatch":
+                celery_task_dispatches.append(evidence)
+                continue
+            if mtype == "celery_queue_route":
+                celery_queue_routes.append(evidence)
+                continue
+            if mtype in {
+                "database_configuration",
+                "sqlalchemy_database_configuration",
+                "neo4j_database_configuration",
+                "elasticsearch_database_configuration",
+            }:
+                configurations.append(evidence)
+                continue
+            if mtype in {"compose_service", "kubernetes_workload"}:
+                deployments.append(evidence)
+                continue
             name = evidence.metadata.get("name")
             if isinstance(name, str) and evidence.metadata.get("is_dev") is not True:
                 manifests[name.lower()].append(evidence)
@@ -1331,16 +1784,64 @@ def _dependency_candidates(
             source_module = evidence.metadata.get("source_module")
             if isinstance(source_module, str):
                 imports.append((source_module, evidence))
+                if source_module == "sqlite3" or source_module.startswith("sqlite3."):
+                    active_db_usage_paths.add(evidence.path)
+        elif evidence.source_record_type == "reference_fact":
+            target = evidence.metadata.get("target_name")
+            ref_kind = evidence.metadata.get("reference_kind")
+            if isinstance(target, str):
+                if (
+                    ref_kind == "inheritance" and target in {"Model", "models.Model"}
+                ) or (
+                    ".objects." in target
+                    or "connection.cursor" in target
+                    or target.startswith("connections[")
+                ):
+                    active_db_usage_paths.add(evidence.path)
+            if (
+                isinstance(target, str)
+                and "." in target
+                and ref_kind in {"attribute", "call"}
+            ):
+                references_by_binding[(evidence.path, target.split(".", 1)[0])].append(
+                    evidence
+                )
 
+    def import_binding(module: str, item: IREvidence) -> str:
+        for name in (
+            item.metadata.get("local_alias"),
+            item.metadata.get("imported_name"),
+        ):
+            if isinstance(name, str) and name:
+                return name
+        return module.split(".")[0]
+
+    binding_modules: dict[tuple[str, str], set[str]] = defaultdict(set)
+    for module, item in imports:
+        binding_modules[(item.path, import_binding(module, item))].add(module)
+
+    imported_scopes = _import_scope_evidence(document.evidence, scope_index)
     grouped: dict[tuple[str, str], tuple[str, set[str]]] = {}
+    client_references: dict[tuple[str, str], set[str]] = defaultdict(set)
     for source_module, import_evidence in imports:
-        scope = scope_index.scope_for_path(import_evidence.path)
+        via_import = imported_scopes.get(import_evidence.path)
+        scope = scope_index.scope_for_path(import_evidence.path) or (
+            via_import[0] if via_import else None
+        )
         if scope is None:
             continue
+        source_path = _normalized_source_path(import_evidence.path)
+        if source_path is None or not _is_application_scope_path(source_path):
+            continue
+
         matches = [
             name
             for name in manifests
             if _dependency_name_matches_import(name, source_module)
+            and any(
+                _manifest_applies_to_source(item, source_path)
+                for item in manifests[name]
+            )
         ]
         if len(matches) != 1:
             continue
@@ -1348,18 +1849,673 @@ def _dependency_candidates(
         if _frameworks_for_import(dependency_name):
             continue
         key = (scope, dependency_name)
+        binding = import_binding(source_module, import_evidence)
+        if len(binding_modules[(import_evidence.path, binding)]) == 1:
+            for reference in references_by_binding.get(
+                (import_evidence.path, binding), ()
+            ):
+                client_references[key].add(reference.evidence_key)
         existing = grouped.get(key)
         evidence_keys = {
             import_evidence.evidence_key,
-            *(item.evidence_key for item in manifests[dependency_name]),
+            *(via_import[1] if via_import else ()),
+            *(
+                item.evidence_key
+                for item in manifests[dependency_name]
+                if _manifest_applies_to_source(item, source_path)
+            ),
         }
         if existing is None:
             grouped[key] = (dependency_name, evidence_keys)
         else:
             existing[1].update(evidence_keys)
 
+    (
+        deployment_records,
+        deployments_by_engine_host,
+        deployments_by_engine_port,
+    ) = _build_deployment_records(deployments)
+    compose_app_scopes: set[str] = set()
+    for link_ev in compose_depends_on:
+        link_scope = scope_index.scope_for_path(link_ev.path)
+        if link_scope is not None:
+            compose_app_scopes.add(link_scope)
+    matched_deployments: set[tuple[str, str]] = set()
     candidates: list[ArchitectureEntity] = []
+
+    # Collect configured database / neo4j / elasticsearch endpoints first so
+    # source-backed Neo4j usage can consolidate with them when unambiguous.
+    endpoint_inputs: list[_EndpointCandidateInput] = []
+    active_db_usage_scopes: set[str] = set()
+    for p in active_db_usage_paths:
+        sc = scope_index.scope_for_path(p) or (
+            imported_scopes[p][0] if p in imported_scopes else None
+        )
+        if sc:
+            active_db_usage_scopes.add(sc)
+
+    django_settings_by_scope: dict[str, set[str]] = defaultdict(set)
+    for ref_ev in django_settings_refs:
+        mod_name = ref_ev.metadata.get("name")
+        if not isinstance(mod_name, str) or not mod_name:
+            continue
+        sc = scope_index.scope_for_path(ref_ev.path) or (
+            imported_scopes[ref_ev.path][0] if ref_ev.path in imported_scopes else None
+        )
+        if sc:
+            django_settings_by_scope[sc].add(mod_name.replace(".", "/") + ".py")
+
+    for evidence in sorted(configurations, key=lambda item: item.evidence_key):
+        configured_engine = evidence.metadata.get("name")
+        config_alias = evidence.metadata.get("scope")
+        if (
+            not isinstance(configured_engine, str)
+            or configured_engine not in _CONFIGURATION_DATABASES
+            or not isinstance(config_alias, str)
+            or not _is_application_scope_path(evidence.path)
+        ):
+            continue
+        via_import = imported_scopes.get(evidence.path)
+        application_scope = scope_index.scope_for_path(evidence.path) or (
+            via_import[0] if via_import else None
+        )
+        mtype = evidence.metadata.get("manifest_type")
+        desc: dict[str, Any] | None = None
+        legacy_fp: str | None = None
+        if mtype == "sqlalchemy_database_configuration":
+            desc = db_endpoint_details.get((evidence.path, config_alias))
+            ver = evidence.metadata.get("version")
+            if isinstance(ver, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", ver):
+                legacy_fp = ver
+            rule_id = "m4.infrastructure.sqlalchemy_database_configuration.v1"
+        elif mtype == "neo4j_database_configuration":
+            desc = _parse_safe_json(evidence.metadata.get("version"))
+            rule_id = "m4.infrastructure.neo4j_configuration.v1"
+        elif mtype == "elasticsearch_database_configuration":
+            desc = _parse_safe_json(evidence.metadata.get("version"))
+            rule_id = "m4.infrastructure.elasticsearch_configuration.v1"
+        else:
+            if application_scope and application_scope in django_settings_by_scope:
+                expected_suffixes = django_settings_by_scope[application_scope]
+                norm_ev = _normalized_source_path(evidence.path) or evidence.path
+                if not any(
+                    norm_ev == suf or norm_ev.endswith(f"/{suf}")
+                    for suf in expected_suffixes
+                ):
+                    continue
+            if (
+                evidence.metadata.get("version") == "starter_default"
+                and application_scope not in active_db_usage_scopes
+            ):
+                continue
+            rule_id = "m4.infrastructure.django_database_configuration.v1"
+        mapped_ids = tuple(
+            sorted(
+                {map_ir_evidence(document.snapshot_id, evidence).logical_id}
+                | {
+                    map_ir_evidence(
+                        document.snapshot_id, evidence_by_key[key]
+                    ).logical_id
+                    for key in (via_import[1] if via_import else ())
+                }
+            )
+        )
+        endpoint_inputs.append(
+            _EndpointCandidateInput(
+                engine=configured_engine,
+                alias=config_alias,
+                path=evidence.path,
+                scope=application_scope,
+                desc=desc,
+                legacy_fingerprint=legacy_fp,
+                evidence_ids=mapped_ids,
+                promotion_rule_id=rule_id,
+            )
+        )
+
+    def _resolve_compose_env_override(
+        env_var: str, *, expected_engines: set[str]
+    ) -> tuple[str, dict[str, Any], list[IREvidence]] | None:
+        items = [
+            (eng, desc, ev)
+            for eng, desc, ev in compose_env_by_var.get(env_var, ())
+            if eng in expected_engines and isinstance(desc.get("ep"), str)
+        ]
+        if not items:
+            return None
+        unique_eps = {(eng, desc["ep"]) for eng, desc, _ in items}
+        if len(unique_eps) != 1:
+            return None
+        eng, desc, _ = items[0]
+        return eng, desc, [ev for _, _, ev in items]
+
+    neo4j_defaults_by_key: dict[
+        tuple[str, str, str], list[tuple[IREvidence, dict[str, Any]]]
+    ] = defaultdict(list)
+    for item in neo4j_defaults:
+        provider = item.metadata.get("scope")
+        parsed = _parse_safe_json(item.metadata.get("version"))
+        if isinstance(provider, str) and parsed is not None:
+            attr = parsed.get("attr")
+            if isinstance(attr, str):
+                neo4j_defaults_by_key[(item.path, provider, attr)].append(
+                    (item, parsed)
+                )
+                cls_name = parsed.get("cls")
+                if isinstance(cls_name, str) and cls_name != provider:
+                    neo4j_defaults_by_key[(item.path, cls_name, attr)].append(
+                        (item, parsed)
+                    )
+    for reference in sorted(neo4j_references, key=lambda item: item.evidence_key):
+        ref_module = reference.metadata.get("scope")
+        ref_provider = reference.metadata.get("version")
+        ref_attribute = reference.metadata.get("name")
+        if not all(
+            isinstance(value, str)
+            for value in (ref_module, ref_provider, ref_attribute)
+        ):
+            continue
+        assert isinstance(ref_module, str) and isinstance(ref_provider, str)
+        assert isinstance(ref_attribute, str)
+        source_path = ref_module.replace(".", "/") + ".py"
+        if not _is_application_scope_path(
+            reference.path
+        ) or not _is_application_scope_path(source_path):
+            continue
+        matching_defaults = neo4j_defaults_by_key.get(
+            (source_path, ref_provider, ref_attribute), []
+        )
+        env_fields = settings_env_fields.get(
+            (source_path, ref_provider, ref_attribute), []
+        )
+        effective_desc: dict[str, Any] | None = None
+        ev_list: list[IREvidence] = [reference]
+        is_default_only = False
+        if len(matching_defaults) == 1:
+            default_ev, default_desc = matching_defaults[0]
+            ev_list.append(default_ev)
+            effective_desc = default_desc
+            is_default_only = True
+            raw_env = default_desc.get("env")
+            if isinstance(raw_env, str):
+                override = _resolve_compose_env_override(
+                    raw_env, expected_engines={"neo4j"}
+                )
+                if override is not None:
+                    _, effective_desc, comp_evs = override
+                    ev_list.extend(comp_evs)
+                    is_default_only = False
+        elif len(env_fields) == 1:
+            env_var, field_ev = env_fields[0]
+            override = _resolve_compose_env_override(
+                env_var, expected_engines={"neo4j"}
+            )
+            if override is not None:
+                _, effective_desc, comp_evs = override
+                ev_list.extend([field_ev, *comp_evs])
+        if effective_desc is None:
+            continue
+        via_import = imported_scopes.get(reference.path)
+        app_scope = scope_index.scope_for_path(reference.path) or (
+            via_import[0] if via_import else None
+        )
+        mapped_ids = tuple(
+            sorted(
+                {map_ir_evidence(document.snapshot_id, ev).logical_id for ev in ev_list}
+            )
+        )
+        endpoint_inputs.append(
+            _EndpointCandidateInput(
+                engine="neo4j",
+                alias=f"{ref_provider}.{ref_attribute}",
+                path=reference.path,
+                scope=app_scope,
+                desc=effective_desc,
+                legacy_fingerprint=None,
+                evidence_ids=mapped_ids,
+                promotion_rule_id="m4.infrastructure.neo4j_settings_default.v1",
+                is_settings_default=is_default_only,
+            )
+        )
+
+    db_defaults_by_key: dict[
+        tuple[str, str, str], list[tuple[str, IREvidence, dict[str, Any]]]
+    ] = defaultdict(list)
+    for item in database_defaults:
+        provider = item.metadata.get("scope")
+        eng = item.metadata.get("name")
+        parsed = _parse_safe_json(item.metadata.get("version"))
+        if isinstance(provider, str) and isinstance(eng, str) and parsed is not None:
+            attr = parsed.get("attr")
+            if isinstance(attr, str):
+                db_defaults_by_key[(item.path, provider, attr)].append(
+                    (eng, item, parsed)
+                )
+                cls_name = parsed.get("cls")
+                if isinstance(cls_name, str) and cls_name != provider:
+                    db_defaults_by_key[(item.path, cls_name, attr)].append(
+                        (eng, item, parsed)
+                    )
+    db_engines = {"postgresql", "mysql", "sqlite", "oracle"}
+    for reference in sorted(sqlalchemy_references, key=lambda item: item.evidence_key):
+        ref_module = reference.metadata.get("scope")
+        ref_provider = reference.metadata.get("version")
+        ref_attribute = reference.metadata.get("name")
+        if not all(
+            isinstance(value, str)
+            for value in (ref_module, ref_provider, ref_attribute)
+        ):
+            continue
+        assert isinstance(ref_module, str) and isinstance(ref_provider, str)
+        assert isinstance(ref_attribute, str)
+        source_path = ref_module.replace(".", "/") + ".py"
+        if not _is_application_scope_path(
+            reference.path
+        ) or not _is_application_scope_path(source_path):
+            continue
+        matching_db_defaults = db_defaults_by_key.get(
+            (source_path, ref_provider, ref_attribute), []
+        )
+        env_fields = settings_env_fields.get(
+            (source_path, ref_provider, ref_attribute), []
+        )
+        eff_engine: str | None = None
+        effective_desc = None
+        ev_list = [reference]
+        is_default_only = False
+        if len(matching_db_defaults) == 1:
+            eff_engine, default_ev, default_desc = matching_db_defaults[0]
+            ev_list.append(default_ev)
+            effective_desc = default_desc
+            is_default_only = True
+            raw_env = default_desc.get("env")
+            if isinstance(raw_env, str):
+                override = _resolve_compose_env_override(
+                    raw_env, expected_engines=db_engines
+                )
+                if override is not None:
+                    eff_engine, effective_desc, comp_evs = override
+                    ev_list.extend(comp_evs)
+                    is_default_only = False
+        elif len(env_fields) == 1:
+            env_var, field_ev = env_fields[0]
+            override = _resolve_compose_env_override(
+                env_var, expected_engines=db_engines
+            )
+            if override is not None:
+                eff_engine, effective_desc, comp_evs = override
+                ev_list.extend([field_ev, *comp_evs])
+            else:
+                sql_drivers = {
+                    "psycopg": "postgresql",
+                    "psycopg2": "postgresql",
+                    "psycopg2-binary": "postgresql",
+                    "asyncpg": "postgresql",
+                    "pymysql": "mysql",
+                    "mysqlclient": "mysql",
+                    "aiomysql": "mysql",
+                }
+                norm_ref = _normalized_source_path(reference.path) or reference.path
+                inferred_engines = {
+                    eng
+                    for drv, eng in sql_drivers.items()
+                    if any(
+                        _manifest_applies_to_source(item, norm_ref)
+                        for item in manifests.get(drv, ())
+                    )
+                }
+                if len(inferred_engines) == 1:
+                    eff_engine = next(iter(inferred_engines))
+                    effective_desc = {"env": env_var, "local": True}
+                    ev_list.append(field_ev)
+                    is_default_only = True
+        if eff_engine is None or effective_desc is None:
+            continue
+        via_import = imported_scopes.get(reference.path)
+        app_scope = scope_index.scope_for_path(reference.path) or (
+            via_import[0] if via_import else None
+        )
+        mapped_ids = tuple(
+            sorted(
+                {map_ir_evidence(document.snapshot_id, ev).logical_id for ev in ev_list}
+            )
+        )
+        endpoint_inputs.append(
+            _EndpointCandidateInput(
+                engine=eff_engine,
+                alias=f"{ref_provider}.{ref_attribute}",
+                path=reference.path,
+                scope=app_scope,
+                desc=effective_desc,
+                legacy_fingerprint=None,
+                evidence_ids=mapped_ids,
+                promotion_rule_id="m4.infrastructure.sqlalchemy_database_configuration.v1",
+                is_settings_default=is_default_only,
+            )
+        )
+
+    if prisma_datasources:
+        import hashlib as _hashlib
+        from posixpath import normpath as _posix_normpath
+
+        prisma_imports = [
+            imp_ev
+            for src_mod, imp_ev in imports
+            if src_mod in {"@prisma/client", "prisma"}
+        ]
+        compose_eng_by_svc = {
+            ev.metadata.get("scope"): ev.metadata.get("name")
+            for ev in deployments
+            if ev.metadata.get("manifest_type") == "compose_service"
+            and isinstance(ev.metadata.get("scope"), str)
+            and isinstance(ev.metadata.get("name"), str)
+        }
+        for ds_ev in sorted(prisma_datasources, key=lambda item: item.evidence_key):
+            ds_engine = ds_ev.metadata.get("name")
+            if not isinstance(ds_engine, str):
+                continue
+            ds_root = (
+                ds_ev.path.rsplit("/prisma/", 1)[0]
+                if "/prisma/" in ds_ev.path
+                else ds_ev.path.rsplit("/", 1)[0] if "/" in ds_ev.path else ""
+            )
+            matching_imps = [
+                imp
+                for imp in prisma_imports
+                if not ds_root
+                or imp.path == ds_root
+                or imp.path.startswith(f"{ds_root}/")
+            ]
+            if not matching_imps:
+                continue
+            scopes = {
+                scope_index.scope_for_path(imp.path)
+                or (
+                    imported_scopes[imp.path][0]
+                    if imp.path in imported_scopes
+                    else None
+                )
+                for imp in matching_imps
+            }
+            scopes.discard(None)
+            if len(scopes) != 1:
+                continue
+            app_scope = next(iter(scopes))
+            ev_list = [ds_ev, *matching_imps]
+            prisma_desc: dict[str, Any] = {"local": True}
+            raw_env = ds_ev.metadata.get("version")
+            if isinstance(raw_env, str) and raw_env:
+                prisma_desc["env"] = raw_env
+            is_default_only = True
+            # Correlate with Compose depends_on only if build context matches ds_root
+            # and target Compose service has the exact same engine.
+            dep_matches: list[tuple[str, IREvidence]] = []
+            for dep_ev in compose_depends_on:
+                dep_svc = dep_ev.metadata.get("name")
+                build_ctx = dep_ev.metadata.get("version")
+                if (
+                    not isinstance(dep_svc, str)
+                    or compose_eng_by_svc.get(dep_svc) != ds_engine
+                ):
+                    continue
+                if isinstance(build_ctx, str) and build_ctx:
+                    comp_dir = (
+                        dep_ev.path.rsplit("/", 1)[0] if "/" in dep_ev.path else ""
+                    )
+                    resolved_ctx = _posix_normpath(
+                        f"{comp_dir}/{build_ctx}" if comp_dir else build_ctx
+                    ).lstrip("./")
+                    if resolved_ctx == ds_root or (
+                        ds_root and resolved_ctx.endswith(f"/{ds_root}")
+                    ):
+                        dep_matches.append((dep_svc, dep_ev))
+            if len(dep_matches) == 1:
+                dep_svc, dep_ev = dep_matches[0]
+                prisma_desc = {
+                    "h": "sha256:"
+                    + _hashlib.sha256(dep_svc.lower().encode("utf-8")).hexdigest()
+                }
+                ev_list.append(dep_ev)
+                is_default_only = False
+            mapped_ids = tuple(
+                sorted(
+                    {
+                        map_ir_evidence(document.snapshot_id, ev).logical_id
+                        for ev in ev_list
+                    }
+                )
+            )
+            endpoint_inputs.append(
+                _EndpointCandidateInput(
+                    engine=ds_engine,
+                    alias=f"prisma.{ds_engine}",
+                    path=matching_imps[0].path,
+                    scope=app_scope,
+                    desc=prisma_desc,
+                    legacy_fingerprint=None,
+                    evidence_ids=mapped_ids,
+                    promotion_rule_id="m4.database.prisma_datasource.v1",
+                    is_settings_default=is_default_only,
+                )
+            )
+
+    # Count distinct database names targeting each deployment (to avoid
+    # merging a Compose server with multiple distinct logical databases).
+    dbs_per_deploy: dict[tuple[str, str], set[str]] = defaultdict(set)
+    for ep_item in endpoint_inputs:
+        deploys = _match_compose_deployments(
+            ep_item.engine,
+            ep_item.desc,
+            ep_item.scope,
+            deployments_by_engine_host,
+            deployments_by_engine_port,
+            compose_app_scopes,
+        )
+        if len(deploys) == 1:
+            deploy = deploys[0]
+            db_hash = ep_item.desc.get("db") if ep_item.desc else None
+            if isinstance(db_hash, str):
+                dbs_per_deploy[(deploy.evidence.path, deploy.service)].add(db_hash)
+
+    # Group configured endpoints by canonical key.
+    @dataclass
+    class _EndpointGroup:
+        engine: str
+        namespace: tuple[str, ...]
+        anchor: tuple[str, ...]
+        name: str
+        status: ArchitectureFactStatus
+        rule_id: str
+        identity_basis: str
+        evidence_ids: set[str]
+        scopes: set[str]
+        evidence_by_scope: dict[str, set[str]]
+        deploy: _DeploymentRecord | None = None
+        unresolved_reason: str | None = None
+        client_reference_evidence: bool = False
+        alias_for_meta: str | None = None
+        is_settings_default: bool = False
+
+    endpoint_groups: dict[
+        tuple[str, tuple[str, ...], tuple[str, ...]], _EndpointGroup
+    ] = {}
+    for ep_item in endpoint_inputs:
+        deploy_match: _DeploymentRecord | None = None
+        ambiguous_deploy = False
+        deploys = _match_compose_deployments(
+            ep_item.engine,
+            ep_item.desc,
+            ep_item.scope,
+            deployments_by_engine_host,
+            deployments_by_engine_port,
+            compose_app_scopes,
+        )
+        if len(deploys) > 1:
+            ambiguous_deploy = True
+        elif len(deploys) == 1:
+            candidate_deploy = deploys[0]
+            db_hash = ep_item.desc.get("db") if ep_item.desc else None
+            distinct_dbs = dbs_per_deploy.get(
+                (candidate_deploy.evidence.path, candidate_deploy.service),
+                set(),
+            )
+            if candidate_deploy.db_hash is not None and isinstance(db_hash, str):
+                if candidate_deploy.db_hash == db_hash:
+                    deploy_match = candidate_deploy
+            elif len(distinct_dbs) <= 1:
+                deploy_match = candidate_deploy
+
+        display = _CONFIGURATION_DATABASES[ep_item.engine]
+        if ambiguous_deploy:
+            ns: tuple[str, ...] = ("configuration",)
+            anc: tuple[str, ...] = (
+                ep_item.path,
+                ep_item.alias,
+                ep_item.engine,
+                "ambiguous",
+            )
+            name = f"{display} ({ep_item.alias}, unresolved)"
+            status = ArchitectureFactStatus.UNRESOLVED
+            basis = "ambiguous_deployment_match"
+            rule_id = ep_item.promotion_rule_id
+            unresolved_reason = "ambiguous_deployment_match"
+        elif deploy_match is not None:
+            ns = ("deployment",)
+            anc = (deploy_match.evidence.path, deploy_match.service)
+            name = f"{display} ({deploy_match.service}, declared)"
+            status = ArchitectureFactStatus.SUPPORTED
+            basis = "configuration_to_deployment_match"
+            rule_id = ep_item.promotion_rule_id
+            unresolved_reason = None
+            matched_deployments.add((deploy_match.evidence.path, deploy_match.service))
+        elif (
+            ep_item.desc is not None
+            and not ep_item.desc.get("local")
+            and isinstance(ep_item.desc.get("ep"), str)
+        ):
+            ns = ("configuration",)
+            anc = (ep_item.engine, ep_item.desc["ep"])
+            name = f"{display} (configured endpoint)"
+            status = (
+                ArchitectureFactStatus.INFERRED
+                if ep_item.is_settings_default
+                else ArchitectureFactStatus.SUPPORTED
+            )
+            basis = "matching_literal_endpoint"
+            rule_id = ep_item.promotion_rule_id
+            unresolved_reason = None
+        elif (
+            ep_item.desc is not None
+            and ep_item.desc.get("local")
+            and isinstance(ep_item.desc.get("ep"), str)
+            and ep_item.scope is not None
+        ):
+            ns = ("configuration", ep_item.scope)
+            anc = (ep_item.engine, ep_item.desc["ep"])
+            name = f"{display} (configured endpoint)"
+            status = (
+                ArchitectureFactStatus.INFERRED
+                if ep_item.is_settings_default
+                else ArchitectureFactStatus.SUPPORTED
+            )
+            basis = "matching_literal_endpoint"
+            rule_id = ep_item.promotion_rule_id
+            unresolved_reason = "unresolved" if ep_item.is_settings_default else None
+        elif ep_item.legacy_fingerprint is not None and ep_item.scope is not None:
+            ns = ("configuration", ep_item.scope)
+            anc = (ep_item.engine, ep_item.legacy_fingerprint)
+            name = f"{display} (configured endpoint)"
+            status = ArchitectureFactStatus.SUPPORTED
+            basis = "matching_literal_endpoint"
+            rule_id = ep_item.promotion_rule_id
+            unresolved_reason = None
+        else:
+            ns = ("configuration",)
+            anc = (ep_item.path, ep_item.alias, ep_item.engine)
+            name = f"{display} ({ep_item.alias}, configured)"
+            status = ArchitectureFactStatus.SUPPORTED
+            basis = "configuration_alias"
+            rule_id = ep_item.promotion_rule_id
+            unresolved_reason = "unresolved" if ep_item.is_settings_default else None
+
+        gkey = (ArchitectureEntityKind.DATABASE.value, ns, anc)
+        grp = endpoint_groups.get(gkey)
+        if grp is None:
+            grp = _EndpointGroup(
+                engine=ep_item.engine,
+                namespace=ns,
+                anchor=anc,
+                name=name,
+                status=status,
+                rule_id=rule_id,
+                identity_basis=basis,
+                evidence_ids=set(ep_item.evidence_ids),
+                scopes={ep_item.scope} if ep_item.scope else set(),
+                evidence_by_scope=(
+                    {ep_item.scope: set(ep_item.evidence_ids)} if ep_item.scope else {}
+                ),
+                deploy=deploy_match,
+                unresolved_reason=unresolved_reason,
+                alias_for_meta=(
+                    ep_item.alias if basis == "configuration_alias" else None
+                ),
+                is_settings_default=ep_item.is_settings_default,
+            )
+            if deploy_match is not None:
+                dep_ev_id = map_ir_evidence(
+                    document.snapshot_id, deploy_match.evidence
+                ).logical_id
+                grp.evidence_ids.add(dep_ev_id)
+            endpoint_groups[gkey] = grp
+        else:
+            grp.evidence_ids.update(ep_item.evidence_ids)
+            if ep_item.scope:
+                grp.scopes.add(ep_item.scope)
+                grp.evidence_by_scope.setdefault(ep_item.scope, set()).update(
+                    ep_item.evidence_ids
+                )
+            if (
+                not ep_item.is_settings_default
+                and grp.status == ArchitectureFactStatus.INFERRED
+            ):
+                grp.status = ArchitectureFactStatus.SUPPORTED
+                grp.is_settings_default = False
+
+    # Index configured infra groups by (scope, engine) for consolidation.
+    configured_groups_by_scope_engine: dict[tuple[str, str], list[_EndpointGroup]] = (
+        defaultdict(list)
+    )
+    for grp in endpoint_groups.values():
+        for sc in grp.scopes:
+            configured_groups_by_scope_engine[(sc, grp.engine)].append(grp)
+
     for (scope, dependency_name), (_, evidence_keys) in sorted(grouped.items()):
+        matching_references = client_references.get((scope, dependency_name), set())
+        evidence_keys.update(matching_references)
+        mapped = tuple(
+            map_ir_evidence(document.snapshot_id, evidence_by_key[key])
+            for key in sorted(evidence_keys)
+        )
+        # Goal C: Consolidate source-backed client usage with a uniquely
+        # matching configured/deployed database entity in the same application scope.
+        if dependency_name in _DATABASE_DEPENDENCIES:
+            dep_engine, _ = _DATABASE_DEPENDENCIES[dependency_name]
+            matching_groups = configured_groups_by_scope_engine.get(
+                (scope, dep_engine), ()
+            )
+            if (matching_references or dep_engine != "neo4j") and len(
+                matching_groups
+            ) == 1:
+                target_grp = matching_groups[0]
+                mapped_id_set = {item.logical_id for item in mapped}
+                target_grp.evidence_ids.update(mapped_id_set)
+                target_grp.evidence_by_scope.setdefault(scope, set()).update(
+                    mapped_id_set
+                )
+                if matching_references:
+                    target_grp.client_reference_evidence = True
+                continue
+
         namespace: tuple[str, ...]
         anchor: tuple[str, ...]
         if dependency_name in _DATABASE_DEPENDENCIES:
@@ -1373,6 +2529,7 @@ def _dependency_candidates(
                 "database_engine": engine,
                 "dependency_name": dependency_name,
                 "usage_evidence": True,
+                "client_reference_evidence": bool(matching_references),
             }
         elif dependency_name in _EXTERNAL_SERVICE_DEPENDENCIES:
             anchor_name, display_name = _EXTERNAL_SERVICE_DEPENDENCIES[dependency_name]
@@ -1405,10 +2562,6 @@ def _dependency_candidates(
             "namespace": namespace,
             "anchor": anchor,
         }
-        mapped = tuple(
-            map_ir_evidence(document.snapshot_id, evidence_by_key[key])
-            for key in sorted(evidence_keys)
-        )
         candidates.append(
             ArchitectureEntity(
                 logical_id=build_entity_logical_id(
@@ -1428,6 +2581,631 @@ def _dependency_candidates(
                 metadata={**metadata, "promotion_rule_id": rule_id},
             )
         )
+
+    # Emit consolidated configured/deployed database entities.
+    for grp in sorted(
+        endpoint_groups.values(),
+        key=lambda g: (g.engine, g.namespace, g.anchor),
+    ):
+        ep_semantic: dict[str, Any] = {
+            "kind": ArchitectureEntityKind.DATABASE.value,
+            "namespace": grp.namespace,
+            "anchor": grp.anchor,
+        }
+        sorted_scopes = tuple(sorted(grp.scopes))
+        meta: dict[str, Any] = {
+            "infrastructure_technology": grp.engine,
+            "evidence_basis": (
+                "deployment_declared"
+                if grp.deploy is not None
+                else "application_configured"
+            ),
+            "runtime_observed": False,
+            "promotion_rule_id": grp.rule_id,
+        }
+        if grp.identity_basis == "configuration_alias" and grp.alias_for_meta:
+            meta["configuration_alias"] = grp.alias_for_meta
+        else:
+            meta["identity_basis"] = grp.identity_basis
+        if grp.deploy is not None:
+            meta["deployment_service"] = grp.deploy.service
+        if grp.unresolved_reason is not None:
+            meta["identity_resolution_status"] = grp.unresolved_reason
+        if grp.client_reference_evidence:
+            meta["client_reference_evidence"] = True
+        if grp.is_settings_default:
+            meta["environment_can_override"] = True
+        if len(sorted_scopes) == 1:
+            meta["application_namespace"] = sorted_scopes[0]
+        elif len(sorted_scopes) > 1:
+            meta["application_namespaces"] = sorted_scopes
+            meta["shared_across_applications"] = True
+            meta["evidence_ids_by_scope"] = {
+                sc: tuple(sorted(ids))
+                for sc, ids in sorted(grp.evidence_by_scope.items())
+            }
+        candidates.append(
+            ArchitectureEntity(
+                logical_id=build_entity_logical_id(
+                    project_id=document.project_id,
+                    repository_id=document.repository_id,
+                    kind=ArchitectureEntityKind.DATABASE,
+                    namespace_parts=grp.namespace,
+                    anchor_parts=grp.anchor,
+                ),
+                semantic_signature=semantic_signature(ep_semantic),
+                kind=ArchitectureEntityKind.DATABASE,
+                name=grp.name,
+                namespace=grp.namespace,
+                status=grp.status,
+                evidence_ids=tuple(sorted(grp.evidence_ids)),
+                source_ir_keys=(),
+                metadata=meta,
+            )
+        )
+
+    # Collect Celery / broker candidates (Goal D).
+    broker_inputs: list[_BrokerCandidateInput] = []
+    broker_defaults_by_key: dict[tuple[str, str, str], list[IREvidence]] = defaultdict(
+        list
+    )
+    for item in broker_defaults:
+        provider, attribute = item.metadata.get("scope"), item.metadata.get("version")
+        if isinstance(provider, str) and isinstance(attribute, str):
+            broker_defaults_by_key[(item.path, provider, attribute)].append(item)
+    for reference in sorted(broker_references, key=lambda item: item.evidence_key):
+        ref_module = reference.metadata.get("scope")
+        ref_provider = reference.metadata.get("version")
+        ref_attribute = reference.metadata.get("name")
+        if not all(
+            isinstance(value, str)
+            for value in (ref_module, ref_provider, ref_attribute)
+        ):
+            continue
+        assert isinstance(ref_module, str) and isinstance(ref_provider, str)
+        assert isinstance(ref_attribute, str)
+        source_path = ref_module.replace(".", "/") + ".py"
+        if not _is_application_scope_path(
+            reference.path
+        ) or not _is_application_scope_path(source_path):
+            continue
+        matching_broker_defaults = broker_defaults_by_key.get(
+            (source_path, ref_provider, ref_attribute), []
+        )
+        env_fields = settings_env_fields.get(
+            (source_path, ref_provider, ref_attribute), []
+        )
+        protocol: str | None = None
+        broker_desc: dict[str, Any] | None = None
+        broker_ev_list: list[IREvidence] = [reference]
+        is_default_only = False
+        if len(matching_broker_defaults) == 1:
+            default = matching_broker_defaults[0]
+            raw_proto = default.metadata.get("name")
+            if raw_proto not in {"amqp", "amqps", "redis", "rediss"}:
+                continue
+            protocol = str(raw_proto)
+            broker_ev_list.append(default)
+            broker_desc = broker_endpoints.get(
+                (source_path, f"{ref_provider}:{ref_attribute}")
+            )
+            is_default_only = True
+            raw_env = broker_desc.get("env") if isinstance(broker_desc, dict) else None
+            if isinstance(raw_env, str):
+                override = _resolve_compose_env_override(
+                    raw_env, expected_engines={"amqp", "amqps", "redis", "rediss"}
+                )
+                if override is not None:
+                    protocol, broker_desc, comp_evs = override
+                    broker_ev_list.extend(comp_evs)
+                    is_default_only = False
+        elif len(env_fields) == 1:
+            env_var, field_ev = env_fields[0]
+            override = _resolve_compose_env_override(
+                env_var, expected_engines={"amqp", "amqps", "redis", "rediss"}
+            )
+            if override is not None:
+                protocol, broker_desc, comp_evs = override
+                broker_ev_list.extend([field_ev, *comp_evs])
+        if protocol is None:
+            continue
+        broker_scope = scope_index.scope_for_path(reference.path)
+        mapped_broker_ids = tuple(
+            sorted(
+                {
+                    map_ir_evidence(document.snapshot_id, item).logical_id
+                    for item in broker_ev_list
+                }
+            )
+        )
+        broker_inputs.append(
+            _BrokerCandidateInput(
+                protocol=protocol,
+                alias=f"{ref_provider}.{ref_attribute}",
+                caller_path=reference.path,
+                scope=broker_scope,
+                desc=broker_desc,
+                evidence_ids=mapped_broker_ids,
+                promotion_rule_id="m4.infrastructure.celery_settings_default.v1",
+                is_settings_default=is_default_only,
+            )
+        )
+    for broker_evidence in sorted(
+        broker_configurations, key=lambda item: item.evidence_key
+    ):
+        protocol = broker_evidence.metadata.get("name")
+        broker_alias = broker_evidence.metadata.get("scope")
+        if (
+            protocol not in {"amqp", "amqps", "redis", "rediss"}
+            or not isinstance(broker_alias, str)
+            or not _is_application_scope_path(broker_evidence.path)
+        ):
+            continue
+        broker_scope = scope_index.scope_for_path(broker_evidence.path)
+        desc = _parse_safe_json(broker_evidence.metadata.get("version"))
+        mapped_id = map_ir_evidence(document.snapshot_id, broker_evidence).logical_id
+        broker_inputs.append(
+            _BrokerCandidateInput(
+                protocol=protocol,
+                alias=broker_alias,
+                caller_path=broker_evidence.path,
+                scope=broker_scope,
+                desc=desc,
+                evidence_ids=(mapped_id,),
+                promotion_rule_id="m4.infrastructure.celery_broker_configuration.v1",
+                is_settings_default=False,
+            )
+        )
+
+    @dataclass
+    class _BrokerGroup:
+        protocol: str
+        namespace: tuple[str, ...]
+        anchor: tuple[str, ...]
+        name: str
+        status: ArchitectureFactStatus
+        rule_id: str
+        evidence_ids: set[str]
+        scopes: set[str]
+        worker_bindings: set[tuple[str, str]]
+        evidence_by_binding: dict[tuple[str, str], set[str]]
+        deploy: _DeploymentRecord | None = None
+        is_settings_default: bool = False
+        unresolved_status: str | None = None
+        alias_for_meta: str | None = None
+
+    broker_groups: dict[tuple[tuple[str, ...], tuple[str, ...]], _BrokerGroup] = {}
+    for b_item in broker_inputs:
+        target_engine = "rabbitmq" if b_item.protocol in {"amqp", "amqps"} else "redis"
+        deploy_match = None
+        ambiguous_deploy = False
+        deploys = _match_compose_deployments(
+            target_engine,
+            b_item.desc,
+            b_item.scope,
+            deployments_by_engine_host,
+            deployments_by_engine_port,
+            compose_app_scopes,
+        )
+        if len(deploys) > 1:
+            ambiguous_deploy = True
+        elif len(deploys) == 1:
+            deploy_match = deploys[0]
+            matched_deployments.add((deploy_match.evidence.path, deploy_match.service))
+
+        if ambiguous_deploy:
+            ns = ("configuration",)
+            anc = (b_item.caller_path, b_item.alias, b_item.protocol, "ambiguous")
+            name = f"{b_item.protocol.upper()} broker (unresolved)"
+            status = ArchitectureFactStatus.UNRESOLVED
+            unresolved_status = "ambiguous_deployment_match"
+        elif deploy_match is not None:
+            _, display_name = _DEPLOYMENT_SERVICES[target_engine]
+            ns = ("deployment",)
+            anc = (deploy_match.evidence.path, deploy_match.service)
+            name = f"{display_name} ({deploy_match.service}, declared)"
+            status = (
+                ArchitectureFactStatus.INFERRED
+                if b_item.is_settings_default
+                else ArchitectureFactStatus.SUPPORTED
+            )
+            unresolved_status = None
+        elif (
+            b_item.desc is not None
+            and not b_item.desc.get("local")
+            and isinstance(b_item.desc.get("ep"), str)
+        ):
+            ns = ("configuration",)
+            anc = (b_item.protocol, b_item.desc["ep"])
+            name = f"{b_item.protocol.upper()} broker (configured)"
+            status = (
+                ArchitectureFactStatus.INFERRED
+                if b_item.is_settings_default
+                else ArchitectureFactStatus.SUPPORTED
+            )
+            unresolved_status = "unresolved"
+        elif b_item.is_settings_default:
+            ns = ("configuration",)
+            anc = (b_item.caller_path, b_item.alias, b_item.protocol)
+            name = f"{b_item.protocol.upper()} broker (source default)"
+            status = ArchitectureFactStatus.INFERRED
+            unresolved_status = "unresolved"
+        else:
+            ns = ("configuration",)
+            anc = (b_item.caller_path, b_item.alias, b_item.protocol)
+            name = f"{b_item.protocol.upper()} broker (configured)"
+            status = ArchitectureFactStatus.SUPPORTED
+            unresolved_status = "unresolved"
+
+        broker_gkey = (ns, anc)
+        bgrp = broker_groups.get(broker_gkey)
+        worker_binding = (b_item.scope, b_item.caller_path) if b_item.scope else None
+        if bgrp is None:
+            bgrp = _BrokerGroup(
+                protocol=b_item.protocol,
+                namespace=ns,
+                anchor=anc,
+                name=name,
+                status=status,
+                rule_id=b_item.promotion_rule_id,
+                evidence_ids=set(b_item.evidence_ids),
+                scopes={b_item.scope} if b_item.scope else set(),
+                worker_bindings={worker_binding} if worker_binding else set(),
+                evidence_by_binding=(
+                    {worker_binding: set(b_item.evidence_ids)} if worker_binding else {}
+                ),
+                deploy=deploy_match,
+                is_settings_default=b_item.is_settings_default,
+                unresolved_status=unresolved_status,
+                alias_for_meta=(
+                    b_item.alias if not b_item.is_settings_default else None
+                ),
+            )
+            if deploy_match is not None:
+                bgrp.evidence_ids.add(
+                    map_ir_evidence(
+                        document.snapshot_id, deploy_match.evidence
+                    ).logical_id
+                )
+            broker_groups[broker_gkey] = bgrp
+        else:
+            bgrp.evidence_ids.update(b_item.evidence_ids)
+            if b_item.scope:
+                bgrp.scopes.add(b_item.scope)
+            if worker_binding:
+                bgrp.worker_bindings.add(worker_binding)
+                bgrp.evidence_by_binding.setdefault(worker_binding, set()).update(
+                    b_item.evidence_ids
+                )
+
+    for bgrp in sorted(broker_groups.values(), key=lambda g: (g.namespace, g.anchor)):
+        kind = (
+            _DEPLOYMENT_SERVICES[bgrp.deploy.engine][0]
+            if bgrp.deploy is not None
+            else ArchitectureEntityKind.MESSAGE_BROKER
+        )
+        b_semantic: dict[str, Any] = {
+            "kind": kind.value,
+            "namespace": bgrp.namespace,
+            "anchor": bgrp.anchor,
+        }
+        sorted_scopes = tuple(sorted(bgrp.scopes))
+        b_meta: dict[str, Any] = {
+            "broker_protocol": bgrp.protocol,
+            "evidence_basis": (
+                "deployment_declared"
+                if bgrp.deploy is not None
+                else (
+                    "source_configuration_default"
+                    if bgrp.is_settings_default
+                    else "application_configured"
+                )
+            ),
+            "runtime_observed": False,
+            "promotion_rule_id": bgrp.rule_id,
+        }
+        if bgrp.deploy is not None:
+            b_meta["infrastructure_technology"] = bgrp.deploy.engine
+            b_meta["deployment_service"] = bgrp.deploy.service
+            b_meta["identity_basis"] = "configuration_to_deployment_match"
+        if bgrp.is_settings_default:
+            b_meta["environment_can_override"] = True
+        if bgrp.unresolved_status is not None:
+            b_meta["identity_resolution_status"] = bgrp.unresolved_status
+        if bgrp.alias_for_meta:
+            b_meta["configuration_alias"] = bgrp.alias_for_meta
+        if len(sorted_scopes) == 1:
+            b_meta["application_namespace"] = sorted_scopes[0]
+        elif len(sorted_scopes) > 1:
+            b_meta["application_namespaces"] = sorted_scopes
+            b_meta["shared_across_applications"] = True
+        if bgrp.worker_bindings:
+            b_meta["celery_worker_bindings"] = tuple(sorted(bgrp.worker_bindings))
+            if len(bgrp.worker_bindings) == 1:
+                b_meta["caller_path"] = next(iter(bgrp.worker_bindings))[1]
+            b_meta["evidence_ids_by_binding"] = {
+                f"{sc}::{cp}": tuple(sorted(ids))
+                for (sc, cp), ids in sorted(bgrp.evidence_by_binding.items())
+            }
+        candidates.append(
+            ArchitectureEntity(
+                logical_id=build_entity_logical_id(
+                    project_id=document.project_id,
+                    repository_id=document.repository_id,
+                    kind=kind,
+                    namespace_parts=bgrp.namespace,
+                    anchor_parts=bgrp.anchor,
+                ),
+                semantic_signature=semantic_signature(b_semantic),
+                kind=kind,
+                name=bgrp.name,
+                namespace=bgrp.namespace,
+                status=bgrp.status,
+                evidence_ids=tuple(sorted(bgrp.evidence_ids)),
+                source_ir_keys=(),
+                metadata=b_meta,
+            )
+        )
+
+    for rec in deployment_records:
+        if (rec.evidence.path, rec.service) in matched_deployments:
+            continue
+        kind, display_name = _DEPLOYMENT_SERVICES[rec.engine]
+        namespace = ("deployment",)
+        anchor = (rec.evidence.path, rec.service)
+        semantic = {"kind": kind.value, "namespace": namespace, "anchor": anchor}
+        deployment_evidence = map_ir_evidence(document.snapshot_id, rec.evidence)
+        candidates.append(
+            ArchitectureEntity(
+                logical_id=build_entity_logical_id(
+                    project_id=document.project_id,
+                    repository_id=document.repository_id,
+                    kind=kind,
+                    namespace_parts=namespace,
+                    anchor_parts=anchor,
+                ),
+                semantic_signature=semantic_signature(semantic),
+                kind=kind,
+                name=f"{display_name} ({rec.service}, declared)",
+                namespace=namespace,
+                status=ArchitectureFactStatus.SUPPORTED,
+                evidence_ids=(deployment_evidence.logical_id,),
+                source_ir_keys=(),
+                metadata={
+                    "infrastructure_technology": rec.engine,
+                    "deployment_service": rec.service,
+                    "evidence_basis": "deployment_declared",
+                    "runtime_observed": False,
+                    "promotion_rule_id": (
+                        "m4.infrastructure.kubernetes_declaration.v1"
+                        if rec.evidence.metadata.get("manifest_type")
+                        == "kubernetes_workload"
+                        else "m4.infrastructure.compose_declaration.v1"
+                    ),
+                },
+            )
+        )
+    broker_candidates = [
+        c for c in candidates if c.kind == ArchitectureEntityKind.MESSAGE_BROKER
+    ]
+    if celery_task_defs and celery_task_dispatches and broker_candidates:
+        route_by_task: dict[str, str] = {}
+        for rt_ev in celery_queue_routes:
+            tname = rt_ev.metadata.get("name")
+            qref = rt_ev.metadata.get("scope")
+            if isinstance(tname, str) and isinstance(qref, str):
+                route_by_task[tname] = qref
+        defs_by_name: dict[str, list[IREvidence]] = defaultdict(list)
+        defs_by_func: dict[str, list[IREvidence]] = defaultdict(list)
+        for def_ev in celery_task_defs:
+            tname = def_ev.metadata.get("name")
+            fname = def_ev.metadata.get("scope")
+            if isinstance(tname, str):
+                defs_by_name[tname].append(def_ev)
+            if isinstance(fname, str):
+                defs_by_func[fname].append(def_ev)
+
+        # Group matched (dispatch, defn) pairs by (app_scope, queue_label)
+        queue_groups: dict[tuple[str, str], dict[str, Any]] = {}
+        for disp_ev in sorted(celery_task_dispatches, key=lambda x: x.evidence_key):
+            disp_name = disp_ev.metadata.get("name")
+            if not isinstance(disp_name, str):
+                continue
+            matched_defs = defs_by_name.get(disp_name) or defs_by_func.get(
+                disp_name.rsplit(".", 1)[-1], []
+            )
+            if not matched_defs:
+                continue
+            disp_scope = scope_index.scope_for_path(disp_ev.path) or (
+                imported_scopes[disp_ev.path][0]
+                if disp_ev.path in imported_scopes
+                else None
+            )
+            if disp_scope is None:
+                continue
+            # Prefer a broker whose application_namespace matches disp_scope;
+            # otherwise use the unique broker if only 1 non-deployment broker exists.
+            scoped_brokers = [
+                b
+                for b in broker_candidates
+                if b.metadata.get("application_namespace") == disp_scope
+            ]
+            if len(scoped_brokers) == 1:
+                broker = scoped_brokers[0]
+            elif len(broker_candidates) == 1:
+                broker = broker_candidates[0]
+            else:
+                continue
+
+            for def_ev in matched_defs:
+                tname = str(def_ev.metadata.get("name") or disp_name)
+                q_label = (
+                    route_by_task.get(tname)
+                    or def_ev.metadata.get("version")
+                    or disp_ev.metadata.get("version")
+                    or "default"
+                )
+                if not isinstance(q_label, str) or not q_label:
+                    q_label = "default"
+                if q_label.startswith("settings."):
+                    q_label = q_label[len("settings.") :]
+                elif "." in q_label and q_label.startswith("self."):
+                    q_label = tname.rsplit(".", 1)[-1]
+                qg_key = (disp_scope, q_label)
+                grp_data = queue_groups.setdefault(
+                    qg_key,
+                    {
+                        "broker": broker,
+                        "tasks": set(),
+                        "producers": {},
+                        "consumers": set(),
+                        "ev_ids": set(),
+                    },
+                )
+                grp_data["tasks"].add(tname)
+                grp_data["producers"][disp_ev.path] = str(
+                    disp_ev.metadata.get("scope") or disp_ev.path
+                )
+                grp_data["consumers"].add(def_ev.path)
+                grp_data["ev_ids"].add(
+                    map_ir_evidence(document.snapshot_id, disp_ev).logical_id
+                )
+                grp_data["ev_ids"].add(
+                    map_ir_evidence(document.snapshot_id, def_ev).logical_id
+                )
+
+        seen_producer_paths: set[str] = set()
+        existing_actor_paths = {
+            c.metadata.get("qualified_name")
+            for c in candidates
+            if c.kind
+            in {
+                ArchitectureEntityKind.WORKER,
+                ArchitectureEntityKind.SERVICE,
+                ArchitectureEntityKind.COMPONENT,
+            }
+            and isinstance(c.metadata.get("qualified_name"), str)
+        }
+        seen_consumer_paths: set[str] = set(existing_actor_paths)  # type: ignore[arg-type]
+        for (app_scope, q_label), gdata in sorted(queue_groups.items()):
+            q_ns = ("queue", app_scope)
+            q_anc = (q_label,)
+            q_sem = {"kind": ArchitectureEntityKind.QUEUE.value, "ns": q_ns, "a": q_anc}
+            candidates.append(
+                ArchitectureEntity(
+                    logical_id=build_entity_logical_id(
+                        project_id=document.project_id,
+                        repository_id=document.repository_id,
+                        kind=ArchitectureEntityKind.QUEUE,
+                        namespace_parts=q_ns,
+                        anchor_parts=q_anc,
+                    ),
+                    semantic_signature=semantic_signature(q_sem),
+                    kind=ArchitectureEntityKind.QUEUE,
+                    name=f"Celery Queue ({q_label})",
+                    namespace=q_ns,
+                    status=ArchitectureFactStatus.INFERRED,
+                    evidence_ids=tuple(sorted(gdata["ev_ids"])),
+                    source_ir_keys=(),
+                    metadata={
+                        "application_namespace": app_scope,
+                        "queue_name": q_label,
+                        "broker_logical_id": gdata["broker"].logical_id,
+                        "producer_paths": tuple(sorted(gdata["producers"])),
+                        "consumer_paths": tuple(sorted(gdata["consumers"])),
+                        "task_names": tuple(sorted(gdata["tasks"])),
+                        "promotion_rule_id": "m4.infrastructure.celery_task_queue.v1",
+                    },
+                )
+            )
+            for prod_path, prod_owner in sorted(gdata["producers"].items()):
+                if prod_path in seen_producer_paths:
+                    continue
+                seen_producer_paths.add(prod_path)
+                p_ns = ("component", app_scope, "task_producer")
+                p_anc = (prod_path,)
+                p_sem = {
+                    "kind": ArchitectureEntityKind.COMPONENT.value,
+                    "ns": p_ns,
+                    "a": p_anc,
+                }
+                prod_ev_ids = tuple(
+                    sorted(
+                        map_ir_evidence(document.snapshot_id, ev).logical_id
+                        for ev in celery_task_dispatches
+                        if ev.path == prod_path
+                    )
+                )
+                candidates.append(
+                    ArchitectureEntity(
+                        logical_id=build_entity_logical_id(
+                            project_id=document.project_id,
+                            repository_id=document.repository_id,
+                            kind=ArchitectureEntityKind.COMPONENT,
+                            namespace_parts=p_ns,
+                            anchor_parts=p_anc,
+                        ),
+                        semantic_signature=semantic_signature(p_sem),
+                        kind=ArchitectureEntityKind.COMPONENT,
+                        name=f"{prod_owner} (Task Producer)",
+                        namespace=p_ns,
+                        status=ArchitectureFactStatus.INFERRED,
+                        evidence_ids=prod_ev_ids,
+                        source_ir_keys=(),
+                        metadata={
+                            "application_namespace": app_scope,
+                            "architectural_role": "task_producer",
+                            "qualified_name": prod_path,
+                            "promotion_rule_id": (
+                                "m4.component.celery_task_producer.v1"
+                            ),
+                        },
+                    )
+                )
+            for cons_path in sorted(gdata["consumers"]):
+                if cons_path in seen_consumer_paths:
+                    continue
+                seen_consumer_paths.add(cons_path)
+                c_ns = ("worker", app_scope, "task_consumer")
+                c_anc = (cons_path,)
+                c_sem = {
+                    "kind": ArchitectureEntityKind.WORKER.value,
+                    "ns": c_ns,
+                    "a": c_anc,
+                }
+                cons_ev_ids = tuple(
+                    sorted(
+                        map_ir_evidence(document.snapshot_id, ev).logical_id
+                        for ev in celery_task_defs
+                        if ev.path == cons_path
+                    )
+                )
+                cons_label = cons_path.rsplit("/", 1)[-1].removesuffix(".py")
+                candidates.append(
+                    ArchitectureEntity(
+                        logical_id=build_entity_logical_id(
+                            project_id=document.project_id,
+                            repository_id=document.repository_id,
+                            kind=ArchitectureEntityKind.WORKER,
+                            namespace_parts=c_ns,
+                            anchor_parts=c_anc,
+                        ),
+                        semantic_signature=semantic_signature(c_sem),
+                        kind=ArchitectureEntityKind.WORKER,
+                        name=f"{cons_label} (Task Consumer)",
+                        namespace=c_ns,
+                        status=ArchitectureFactStatus.INFERRED,
+                        evidence_ids=cons_ev_ids,
+                        source_ir_keys=(),
+                        metadata={
+                            "application_namespace": app_scope,
+                            "architectural_role": "worker",
+                            "qualified_name": cons_path,
+                            "promotion_rule_id": "m4.worker.celery_task_consumer.v1",
+                        },
+                    )
+                )
+
     return tuple(candidates)
 
 

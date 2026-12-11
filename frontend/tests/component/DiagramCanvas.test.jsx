@@ -2,7 +2,7 @@ import React from 'react';
 import { render, act, waitFor, fireEvent } from '@testing-library/react';
 import { describe,it,expect,vi } from 'vitest';
 import { diagramFixture } from '../diagramFixtures.js';
-import { DiagramCanvas, DiagramNode } from '../../src/components/diagrams/DiagramCanvas.jsx';
+import { DiagramCanvas, DiagramNode, DiagramEdge } from '../../src/components/diagrams/DiagramCanvas.jsx';
 const control=vi.hoisted(()=>({init:null,nodes:null,edges:null,camera:{fitView:vi.fn(),setCenter:vi.fn()}}));
 vi.mock('@xyflow/react',()=>({ReactFlowProvider:({children})=>children,ReactFlow:({onInit,nodes,edges})=>{control.init=onInit;control.nodes=nodes;control.edges=edges;return <div/>},Controls:()=>null,Handle:()=>null,Position:{Top:'top',Bottom:'bottom'},useReactFlow:()=>control.camera}));
 describe('camera initialization and selection',()=>{
@@ -24,6 +24,26 @@ describe('camera initialization and selection',()=>{
     fireEvent.click(node);
     expect(onSelect).toHaveBeenCalledWith(item.entity);
     expect(pane).not.toHaveBeenCalled();
+  });
+  it('selects the actual relationship without clearing pane selection',()=>{
+    const value=diagramFixture(),item=value.spec.edges[0],route=value.layout.routes.find(row=>row.edge_id===item.id),onSelectRelationship=vi.fn(),pane=vi.fn();
+    const {getByLabelText}=render(<svg onClick={pane}><DiagramEdge id={item.id} data={{item,route,labels:[],glyphs:new Map(),onSelectRelationship}}/></svg>);
+    fireEvent.click(getByLabelText(item.label));
+    expect(onSelectRelationship).toHaveBeenCalledWith(item);
+    expect(pane).not.toHaveBeenCalled();
+  });
+  it('renders both directed routes and arrowheads in a three-node chain',()=>{
+    const select=vi.fn();
+    const routes=[
+      {id:'first',start:{x:0,y:0},end:{x:0,y:100000}},
+      {id:'second',start:{x:0,y:100000},end:{x:100000,y:100000}},
+    ];
+    const {container}=render(<svg>{routes.map(route=><DiagramEdge key={route.id} id={route.id} data={{item:{id:route.id,label:route.id},route:{sections:[{start:route.start,bends:[],end:route.end}]},labels:[],glyphs:new Map(),onSelectRelationship:select}}/>)}</svg>);
+    const directed=container.querySelectorAll('path[marker-end]');
+    expect(directed).toHaveLength(2);
+    expect([...directed].map(path=>path.getAttribute('d'))).toEqual(['M 0 0 L 0 100','M 0 100 L 100 100']);
+    expect(container.querySelectorAll('marker')).toHaveLength(2);
+    expect([...directed].map(path=>path.getAttribute('marker-end'))).toEqual(['url(#arrow-first)','url(#arrow-second)']);
   });
   it('suppresses a late initial fit after the user has selected; explicit focus is one-shot',async()=>{
     const value=diagramFixture(),node=value.spec.nodes[0];

@@ -17,6 +17,18 @@ import {
 } from '../contracts/intelligenceContracts.js';
 
 export const diagramService = {
+  async getLocalSpec(versionId, template, { projectId, signal, view } = {}) {
+    const url = `/architecture-versions/${encodeURIComponent(versionId)}/diagrams/${encodeURIComponent(template)}/local-spec?project_id=${encodeURIComponent(projectId)}`;
+    const data = view
+      ? await apiClient.post(url, view, { signal, timeoutMs: 180000 })
+      : await apiClient.get(url, { signal, timeoutMs: 180000 });
+    if (data?.mode !== 'local_unpublished') throw new Error('Invalid local diagram response.');
+    await validateLocalSpec(data.spec);
+    if (data.spec.scope.project_id !== projectId || data.spec.scope.architecture_version_id !== versionId || data.spec.template !== template) {
+      throw new Error('Local diagram scope mismatch.');
+    }
+    return data;
+  },
   async getLocalPreview(versionId, template, { projectId, signal } = {}) {
     const data = await apiClient.get(
       `/architecture-versions/${encodeURIComponent(versionId)}/diagrams/${encodeURIComponent(template)}/local-preview?project_id=${encodeURIComponent(projectId)}`,

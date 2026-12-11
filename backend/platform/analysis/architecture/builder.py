@@ -135,6 +135,13 @@ class ArchitectureBuilder:
         entities_by_id = {item.logical_id: item for item in resolved.entities}
         source_entities_by_key = {item.ir_key: item for item in source.entities}
         source_evidence = {item.evidence_key: item for item in source.evidence}
+        persistence_write_paths = {
+            item.path
+            for item in source.evidence
+            if item.source_record_type == "manifest_fact"
+            and item.metadata.get("manifest_type") == "persistence_operation"
+            and item.metadata.get("name") == "write"
+        }
         evidence = {item.logical_id: item for item in resolved.evidence}
         descriptor_index = _DescriptorIdentityIndex.build(resolved.entities)
         relationships: list[ArchitectureRelationship] = []
@@ -201,12 +208,30 @@ class ArchitectureBuilder:
                     item.evidence_keys,
                     evidence,
                 )
+                src_entity = entities_by_id[source_logical_id]
+                tgt_entity = entities_by_id[target_logical_id]
+                rel_meta: dict[str, Any] = dict(item.metadata)
+                if (
+                    tgt_entity.kind == ArchitectureEntityKind.DATABASE
+                    and src_entity.kind
+                    in {
+                        ArchitectureEntityKind.SERVICE,
+                        ArchitectureEntityKind.COMPONENT,
+                        ArchitectureEntityKind.DATA_REPOSITORY,
+                    }
+                    and any(
+                        evidence[eid].path in persistence_write_paths
+                        for eid in src_entity.evidence_ids
+                        if eid in evidence
+                    )
+                ):
+                    rel_meta["persistence_action"] = "write"
                 kind, rule_id = _relationship_kind_for_target(
                     kind,
                     rule_id,
-                    entities_by_id[source_logical_id],
-                    entities_by_id[target_logical_id],
-                    item.metadata,
+                    src_entity,
+                    tgt_entity,
+                    rel_meta,
                 )
                 relationships.append(
                     _relationship(
@@ -239,12 +264,30 @@ class ArchitectureBuilder:
                             ),
                             evidence,
                         )
+                        src_entity = entities_by_id[source_logical_id]
+                        tgt_entity = entities_by_id[target_logical_id]
+                        rel_meta = dict(item.metadata)
+                        if (
+                            tgt_entity.kind == ArchitectureEntityKind.DATABASE
+                            and src_entity.kind
+                            in {
+                                ArchitectureEntityKind.SERVICE,
+                                ArchitectureEntityKind.COMPONENT,
+                                ArchitectureEntityKind.DATA_REPOSITORY,
+                            }
+                            and any(
+                                evidence[eid].path in persistence_write_paths
+                                for eid in src_entity.evidence_ids
+                                if eid in evidence
+                            )
+                        ):
+                            rel_meta["persistence_action"] = "write"
                         resolved_kind, resolved_rule_id = _relationship_kind_for_target(
                             kind,
                             rule_id,
-                            entities_by_id[source_logical_id],
-                            entities_by_id[target_logical_id],
-                            item.metadata,
+                            src_entity,
+                            tgt_entity,
+                            rel_meta,
                         )
                         relationships.append(
                             _relationship(
@@ -291,6 +334,11 @@ class ArchitectureBuilder:
         relationships.extend(_scope_relationships(source, resolved.entities, evidence))
         relationships.extend(
             _route_handler_relationships(source, resolved.entities, descriptor_index)
+        )
+        relationships.extend(
+            _cross_application_relationships(
+                source, resolved.entities, evidence, source_evidence
+            )
         )
         merged_relationships = _merge_relationships(relationships)
         merged_unresolved = _merge_unresolved(unresolved_relationships)
@@ -567,14 +615,42 @@ def _relationship_kind_for_target(
     target: ArchitectureEntity,
     metadata: Mapping[str, Any],
 ) -> tuple[ArchitectureRelationshipKind, str]:
+    if kind == ArchitectureRelationshipKind.CALLS and target.kind in {
+        ArchitectureEntityKind.LIBRARY,
+        ArchitectureEntityKind.CONFIGURATION_COMPONENT,
+    }:
+        return (
+            ArchitectureRelationshipKind.DEPENDS_ON,
+            f"{rule_id}.static_library_dependency",
+        )
     if (
         kind == ArchitectureRelationshipKind.CALLS
-        and source.kind == ArchitectureEntityKind.DATA_REPOSITORY
+        and source.kind
+        in {
+            ArchitectureEntityKind.SERVICE,
+            ArchitectureEntityKind.COMPONENT,
+            ArchitectureEntityKind.DATA_REPOSITORY,
+        }
         and target.kind == ArchitectureEntityKind.DATABASE
+        and metadata.get("persistence_action") == "write"
     ):
         return (
             ArchitectureRelationshipKind.PERSISTS_TO,
-            f"{rule_id}.static_persistence_usage",
+            f"{rule_id}.explicit_persistence_write",
+        )
+    if kind == ArchitectureRelationshipKind.CALLS and target.kind not in {
+        ArchitectureEntityKind.SERVICE,
+        ArchitectureEntityKind.MODULE,
+        ArchitectureEntityKind.COMPONENT,
+        ArchitectureEntityKind.CONTROLLER,
+        ArchitectureEntityKind.DATA_REPOSITORY,
+        ArchitectureEntityKind.ENDPOINT,
+        ArchitectureEntityKind.EXTERNAL_API,
+        ArchitectureEntityKind.DATABASE,
+    }:
+        return (
+            ArchitectureRelationshipKind.DEPENDS_ON,
+            f"{rule_id}.static_dependency",
         )
     if kind == ArchitectureRelationshipKind.IMPORTS and target.kind not in {
         ArchitectureEntityKind.MODULE,
@@ -585,9 +661,33 @@ def _relationship_kind_for_target(
             ArchitectureRelationshipKind.DEPENDS_ON,
             f"{rule_id}.static_infrastructure_dependency",
         )
+    if (
+        kind == ArchitectureRelationshipKind.IMPORTS
+        and target.kind == ArchitectureEntityKind.MODULE
+        and source.kind
+        in {
+            ArchitectureEntityKind.CONTROLLER,
+            ArchitectureEntityKind.SERVICE,
+            ArchitectureEntityKind.WORKER,
+            ArchitectureEntityKind.DATA_REPOSITORY,
+            ArchitectureEntityKind.COMPONENT,
+        }
+        and source.metadata.get("application_namespace") is not None
+        and source.metadata.get("application_namespace")
+        == target.metadata.get("application_namespace")
+    ):
+        return (
+            ArchitectureRelationshipKind.DEPENDS_ON,
+            f"{rule_id}.internal_component_dependency",
+        )
     if kind == ArchitectureRelationshipKind.DEPENDS_ON:
         resolved = _dependency_relationship_kind(source, target, metadata)
-        return resolved, f"{rule_id}.{resolved.value}"
+        suffix = (
+            "explicit_persistence_write"
+            if resolved == ArchitectureRelationshipKind.PERSISTS_TO
+            else resolved.value
+        )
+        return resolved, f"{rule_id}.{suffix}"
     return kind, rule_id
 
 
@@ -596,11 +696,16 @@ def _dependency_relationship_kind(
     target: ArchitectureEntity,
     metadata: Mapping[str, Any],
 ) -> ArchitectureRelationshipKind:
-    if target.kind == ArchitectureEntityKind.DATABASE and source.kind in {
-        ArchitectureEntityKind.SERVICE,
-        ArchitectureEntityKind.COMPONENT,
-        ArchitectureEntityKind.DATA_REPOSITORY,
-    }:
+    if (
+        target.kind == ArchitectureEntityKind.DATABASE
+        and source.kind
+        in {
+            ArchitectureEntityKind.SERVICE,
+            ArchitectureEntityKind.COMPONENT,
+            ArchitectureEntityKind.DATA_REPOSITORY,
+        }
+        and metadata.get("persistence_action") == "write"
+    ):
         return ArchitectureRelationshipKind.PERSISTS_TO
     if target.kind in {
         ArchitectureEntityKind.EXTERNAL_SERVICE,
@@ -714,13 +819,379 @@ def _scope_relationships(
             applications[scope].append(entity)
     if not applications:
         return []
+    persistence_write_paths: set[str] = set()
+    persistence_write_evidence_by_path: dict[str, list[str]] = defaultdict(list)
+    for ev in document.evidence:
+        if (
+            ev.source_record_type == "manifest_fact"
+            and ev.metadata.get("manifest_type") == "persistence_operation"
+            and ev.metadata.get("name") == "write"
+        ):
+            persistence_write_paths.add(ev.path)
+            persistence_write_evidence_by_path[ev.path].append(
+                map_ir_evidence(document.snapshot_id, ev).logical_id
+            )
+    persistence_writers_by_scope: dict[str, dict[str, set[str]]] = defaultdict(
+        lambda: defaultdict(set)
+    )
+    if persistence_write_paths:
+        # Index DATA_REPOSITORY/SERVICE/COMPONENT entities by stem for imports
+        repo_paths_by_scope_stem: dict[tuple[str, str], set[str]] = defaultdict(set)
+        for ent in entities:
+            ent_scope = ent.metadata.get("application_namespace")
+            if not isinstance(ent_scope, str) or ent.kind not in {
+                ArchitectureEntityKind.DATA_REPOSITORY,
+                ArchitectureEntityKind.SERVICE,
+                ArchitectureEntityKind.COMPONENT,
+            }:
+                continue
+            for eid in ent.evidence_ids:
+                arch_ev = evidence.get(eid)
+                if arch_ev is None:
+                    continue
+                if arch_ev.path in persistence_write_paths:
+                    persistence_writers_by_scope[ent_scope][arch_ev.path].update(
+                        persistence_write_evidence_by_path[arch_ev.path]
+                    )
+                stem = PurePosixPath(arch_ev.path).with_suffix("").as_posix()
+                repo_paths_by_scope_stem[(ent_scope, stem)].add(arch_ev.path)
+        for ev in document.evidence:
+            if (
+                ev.source_record_type != "import_fact"
+                or ev.path not in persistence_write_paths
+            ):
+                continue
+            src_mod = str(ev.metadata.get("source_module") or "")
+            if not src_mod.startswith("."):
+                continue
+            from posixpath import normpath as _posix_normpath
+
+            parent = PurePosixPath(ev.path).parent
+            joined = PurePosixPath(
+                _posix_normpath(f"{parent.as_posix()}/{src_mod}")
+                if parent.as_posix() != "."
+                else src_mod
+            )
+            stem = joined.with_suffix("").as_posix().lstrip("./")
+            for (ent_scope, ent_stem), ent_paths in repo_paths_by_scope_stem.items():
+                if ent_stem == stem:
+                    for ep in ent_paths:
+                        persistence_writers_by_scope[ent_scope][ep].update(
+                            persistence_write_evidence_by_path[ev.path]
+                        )
+    engines_by_path: dict[str, set[str]] = defaultdict(set)
+    for ev in document.evidence:
+        if ev.source_record_type == "import_fact":
+            mod = str(ev.metadata.get("source_module") or "").casefold()
+            if mod == "sqlalchemy" or mod.startswith("sqlalchemy."):
+                engines_by_path[ev.path].add("sql")
+            elif any(
+                mod == tok or mod.startswith(f"{tok}.") or mod.startswith(f"{tok}/")
+                for tok in (
+                    "psycopg",
+                    "psycopg2",
+                    "asyncpg",
+                    "pg",
+                    "@prisma/client",
+                    "prisma",
+                )
+            ):
+                engines_by_path[ev.path].add("postgresql")
+            elif any(
+                mod == tok or mod.startswith(f"{tok}.") or mod.startswith(f"{tok}/")
+                for tok in ("pymongo", "motor", "mongoose", "mongodb")
+            ):
+                engines_by_path[ev.path].add("mongodb")
+            elif mod == "neo4j" or mod.startswith("neo4j."):
+                engines_by_path[ev.path].add("neo4j")
+            elif "elasticsearch" in mod.split(".") or any(
+                mod == tok or mod.startswith(f"{tok}.") or mod.startswith(f"{tok}/")
+                for tok in ("elasticsearch", "@elastic/elasticsearch")
+            ):
+                engines_by_path[ev.path].add("elasticsearch")
+        elif ev.source_record_type == "manifest_fact":
+            mtype = ev.metadata.get("manifest_type")
+            if mtype in {
+                "sqlalchemy_database_configuration",
+                "sqlalchemy_settings_reference",
+                "postgres_database_configuration",
+            }:
+                engines_by_path[ev.path].add("postgresql")
+            elif mtype == "mongodb_database_configuration":
+                engines_by_path[ev.path].add("mongodb")
+            elif mtype == "neo4j_database_configuration":
+                engines_by_path[ev.path].add("neo4j")
+            elif mtype == "elasticsearch_database_configuration":
+                engines_by_path[ev.path].add("elasticsearch")
+
+    db_counts_by_scope_tech: dict[tuple[str, str], int] = defaultdict(int)
+    for ent in entities:
+        if ent.kind != ArchitectureEntityKind.DATABASE:
+            continue
+        tech = ent.metadata.get("infrastructure_technology")
+        if not isinstance(tech, str) or not tech:
+            continue
+        raw_scopes = ent.metadata.get("application_namespaces")
+        if isinstance(raw_scopes, (list, tuple)) and raw_scopes:
+            ent_scopes = [s for s in raw_scopes if isinstance(s, str)]
+        else:
+            single_scope = ent.metadata.get("application_namespace")
+            ent_scopes = [single_scope] if isinstance(single_scope, str) else []
+        for sc in ent_scopes:
+            db_counts_by_scope_tech[(sc, tech)] += 1
+
     output: list[ArchitectureRelationship] = []
+    workers_by_path: dict[str, list[ArchitectureEntity]] = defaultdict(list)
+    for worker in entities:
+        if worker.kind == ArchitectureEntityKind.WORKER:
+            for path in {
+                evidence[key].path for key in worker.evidence_ids if key in evidence
+            }:
+                workers_by_path[path].append(worker)
+    actors_by_path: dict[str, list[ArchitectureEntity]] = defaultdict(list)
+    for actor in entities:
+        if actor.kind in {
+            ArchitectureEntityKind.WORKER,
+            ArchitectureEntityKind.SERVICE,
+            ArchitectureEntityKind.COMPONENT,
+        }:
+            qname = actor.metadata.get("qualified_name")
+            if isinstance(qname, str) and qname:
+                actors_by_path[qname].append(actor)
+
     for entity in entities:
         if entity.kind in {
             ArchitectureEntityKind.APPLICATION,
             ArchitectureEntityKind.FRONTEND_APPLICATION,
         }:
             continue
+        if (
+            entity.kind == ArchitectureEntityKind.QUEUE
+            and entity.metadata.get("promotion_rule_id")
+            == "m4.infrastructure.celery_task_queue.v1"
+        ):
+            broker_id = entity.metadata.get("broker_logical_id")
+            if isinstance(broker_id, str) and broker_id:
+                output.append(
+                    _relationship(
+                        document,
+                        kind=ArchitectureRelationshipKind.DEPENDS_ON,
+                        source_logical_id=entity.logical_id,
+                        target_logical_id=broker_id,
+                        status=ArchitectureFactStatus.INFERRED,
+                        evidence_ids=entity.evidence_ids,
+                        source_ir_keys=entity.source_ir_keys,
+                        rule_id="m4.relationship.celery_queue_broker.v1",
+                    )
+                )
+            for prod_path in entity.metadata.get("producer_paths") or ():
+                for prod_actor in actors_by_path.get(prod_path, ()):
+                    output.append(
+                        _relationship(
+                            document,
+                            kind=ArchitectureRelationshipKind.PRODUCES,
+                            source_logical_id=prod_actor.logical_id,
+                            target_logical_id=entity.logical_id,
+                            status=ArchitectureFactStatus.INFERRED,
+                            evidence_ids=tuple(
+                                sorted(
+                                    set(prod_actor.evidence_ids)
+                                    | set(entity.evidence_ids)
+                                )
+                            ),
+                            source_ir_keys=(),
+                            rule_id="m4.relationship.celery_task_producer.v1",
+                        )
+                    )
+            for cons_path in entity.metadata.get("consumer_paths") or ():
+                for cons_actor in actors_by_path.get(cons_path, ()):
+                    output.append(
+                        _relationship(
+                            document,
+                            kind=ArchitectureRelationshipKind.CONSUMES,
+                            source_logical_id=cons_actor.logical_id,
+                            target_logical_id=entity.logical_id,
+                            status=ArchitectureFactStatus.INFERRED,
+                            evidence_ids=tuple(
+                                sorted(
+                                    set(cons_actor.evidence_ids)
+                                    | set(entity.evidence_ids)
+                                )
+                            ),
+                            source_ir_keys=(),
+                            rule_id="m4.relationship.celery_task_consumer.v1",
+                        )
+                    )
+            continue
+        worker_bindings = entity.metadata.get("celery_worker_bindings")
+        if entity.kind in {
+            ArchitectureEntityKind.MESSAGE_BROKER,
+            ArchitectureEntityKind.DATABASE,
+        } and (
+            worker_bindings
+            or entity.metadata.get("promotion_rule_id")
+            in {
+                "m4.infrastructure.celery_broker_configuration.v1",
+                "m4.infrastructure.celery_settings_default.v1",
+            }
+        ):
+            by_binding = entity.metadata.get("evidence_ids_by_binding") or {}
+            bindings_to_check: list[tuple[str, str, tuple[str, ...]]] = []
+            if isinstance(worker_bindings, (list, tuple)) and worker_bindings:
+                for pair in worker_bindings:
+                    if isinstance(pair, (list, tuple)) and len(pair) == 2:
+                        b_scope, b_path = pair[0], pair[1]
+                        if isinstance(b_scope, str) and isinstance(b_path, str):
+                            ev_ids = tuple(
+                                by_binding.get(
+                                    f"{b_scope}::{b_path}", entity.evidence_ids
+                                )
+                            )
+                            bindings_to_check.append((b_scope, b_path, ev_ids))
+            else:
+                scope = entity.metadata.get("application_namespace")
+                if isinstance(scope, str) and len(applications.get(scope, ())) == 1:
+                    paths = {
+                        evidence[key].path
+                        for key in entity.evidence_ids
+                        if key in evidence
+                    }
+                    caller_path = entity.metadata.get("caller_path")
+                    if isinstance(caller_path, str):
+                        paths &= {caller_path}
+                    for path in sorted(paths):
+                        bindings_to_check.append((scope, path, entity.evidence_ids))
+            for b_scope, b_path, ev_ids in bindings_to_check:
+                if len(applications.get(b_scope, ())) != 1:
+                    continue
+                matching_workers = {
+                    item.logical_id: item
+                    for item in workers_by_path.get(b_path, ())
+                    if item.metadata.get("application_namespace") == b_scope
+                }
+                if len(matching_workers) == 1:
+                    worker = next(iter(matching_workers.values()))
+                    output.append(
+                        _relationship(
+                            document,
+                            kind=ArchitectureRelationshipKind.DEPENDS_ON,
+                            source_logical_id=worker.logical_id,
+                            target_logical_id=entity.logical_id,
+                            status=ArchitectureFactStatus.INFERRED,
+                            evidence_ids=tuple(
+                                sorted(set(ev_ids) | set(worker.evidence_ids))
+                            ),
+                            source_ir_keys=worker.source_ir_keys,
+                            rule_id="m4.relationship.celery_broker_configuration.v1",
+                        )
+                    )
+            continue
+
+        if entity.kind == ArchitectureEntityKind.DATABASE and (
+            entity.metadata.get("evidence_basis") == "application_configured"
+            or entity.metadata.get("identity_basis")
+            == "configuration_to_deployment_match"
+            or (
+                entity.metadata.get("promotion_rule_id")
+                == "m4.database.manifest_and_source_usage.v1"
+                and entity.metadata.get("client_reference_evidence") is True
+            )
+        ):
+            raw_scopes = entity.metadata.get("application_namespaces")
+            if isinstance(raw_scopes, (list, tuple)) and raw_scopes:
+                target_scopes = [s for s in raw_scopes if isinstance(s, str)]
+            else:
+                single_scope = entity.metadata.get("application_namespace")
+                target_scopes = [single_scope] if isinstance(single_scope, str) else []
+            ev_by_scope = entity.metadata.get("evidence_ids_by_scope") or {}
+            for sc in target_scopes:
+                owners = applications.get(sc, ())
+                if len(owners) != 1:
+                    continue
+                owner = owners[0]
+                scoped_ev_ids = tuple(ev_by_scope.get(sc, entity.evidence_ids))
+                # Static dependency evidence, not an observed runtime connection.
+                output.append(
+                    _relationship(
+                        document,
+                        kind=ArchitectureRelationshipKind.DEPENDS_ON,
+                        source_logical_id=owner.logical_id,
+                        target_logical_id=entity.logical_id,
+                        status=ArchitectureFactStatus.INFERRED,
+                        evidence_ids=scoped_ev_ids,
+                        source_ir_keys=entity.source_ir_keys,
+                        rule_id="m4.relationship.application_database_evidence.v1",
+                    )
+                )
+                scoped_db_paths = {
+                    evidence[eid].path for eid in scoped_ev_ids if eid in evidence
+                }
+                writer_paths = persistence_writers_by_scope.get(sc, {})
+                tech = entity.metadata.get("infrastructure_technology")
+                is_unique_in_scope = (
+                    isinstance(tech, str)
+                    and db_counts_by_scope_tech.get((sc, tech), 0) == 1
+                    and entity.metadata.get("identity_resolution_status") != "ambiguous"
+                    and entity.status != ArchitectureFactStatus.CONFLICTING
+                )
+                matching_engines: set[str] = set()
+                if isinstance(tech, str):
+                    matching_engines.add(tech)
+                    if tech in {"postgresql", "mysql", "sqlite"}:
+                        matching_engines.add("sql")
+                if writer_paths and (scoped_db_paths or is_unique_in_scope):
+                    for writer in entities:
+                        if (
+                            writer.kind
+                            not in {
+                                ArchitectureEntityKind.DATA_REPOSITORY,
+                                ArchitectureEntityKind.SERVICE,
+                                ArchitectureEntityKind.COMPONENT,
+                            }
+                            or writer.metadata.get("application_namespace") != sc
+                        ):
+                            continue
+                        w_paths = {
+                            evidence[eid].path
+                            for eid in writer.evidence_ids
+                            if eid in evidence
+                        }
+                        matched_paths = w_paths & scoped_db_paths & writer_paths.keys()
+                        if not matched_paths and is_unique_in_scope:
+                            matched_paths = {
+                                wp
+                                for wp in (w_paths & writer_paths.keys())
+                                if engines_by_path.get(wp, set()) & matching_engines
+                            }
+                        if not matched_paths:
+                            continue
+                        write_ev_ids = tuple(
+                            sorted(
+                                {
+                                    *scoped_ev_ids,
+                                    *(
+                                        eid
+                                        for mp in matched_paths
+                                        for eid in writer_paths[mp]
+                                        if eid in evidence
+                                    ),
+                                }
+                            )
+                        )
+                        output.append(
+                            _relationship(
+                                document,
+                                kind=ArchitectureRelationshipKind.PERSISTS_TO,
+                                source_logical_id=writer.logical_id,
+                                target_logical_id=entity.logical_id,
+                                status=ArchitectureFactStatus.INFERRED,
+                                evidence_ids=write_ev_ids,
+                                source_ir_keys=entity.source_ir_keys,
+                                rule_id="m4.relationship.explicit_persistence_write",
+                            )
+                        )
+            continue
+
         scope = entity.metadata.get("application_namespace")
         owners = applications.get(scope, ()) if isinstance(scope, str) else ()
         if len(owners) != 1:
@@ -758,6 +1229,234 @@ def _scope_relationships(
         for evidence_id in entity.evidence_ids:
             if evidence_id not in evidence:
                 raise KeyError(f"missing scoped entity evidence: {evidence_id}")
+    return output
+
+
+def _normalize_api_route(path: str) -> tuple[str, ...]:
+    cleaned = path.strip().split("?", 1)[0].split("#", 1)[0].strip("/")
+    if not cleaned:
+        return ()
+    parts: list[str] = []
+    for seg in cleaned.split("/"):
+        if (seg.startswith("{") and seg.endswith("}")) or seg.startswith(":"):
+            parts.append("{p}")
+        else:
+            parts.append(seg.lower())
+    return tuple(parts)
+
+
+def _route_matches(call_segs: tuple[str, ...], endpoint_segs: tuple[str, ...]) -> bool:
+    if not call_segs or not endpoint_segs:
+        return False
+    # Avoid trivial 1-segment root matches like /api against everything.
+    if len(call_segs) < 2 and len(endpoint_segs) < 2:
+        return call_segs == endpoint_segs
+    if len(call_segs) == len(endpoint_segs):
+        return all(
+            a == b or a == "{p}" or b == "{p}"
+            for a, b in zip(call_segs, endpoint_segs, strict=True)
+        )
+    # Allow a call to a collection/resource prefix (e.g. /api/v1/projects)
+    # to match endpoints under it (/api/v1/projects/{p}).
+    if len(call_segs) >= 2 and len(call_segs) < len(endpoint_segs):
+        return all(
+            a == b or a == "{p}" or b == "{p}"
+            for a, b in zip(call_segs, endpoint_segs[: len(call_segs)], strict=True)
+        )
+    # Or a longer client path (/api/v1/analyses/{p}/events) matching a mounted
+    # router prefix (/api/v1/analyses).
+    if len(endpoint_segs) >= 2 and len(endpoint_segs) < len(call_segs):
+        return all(
+            a == b or a == "{p}" or b == "{p}"
+            for a, b in zip(call_segs[: len(endpoint_segs)], endpoint_segs, strict=True)
+        )
+    return False
+
+
+def _cross_application_relationships(
+    document: IRDocument,
+    entities: tuple[ArchitectureEntity, ...],
+    evidence: dict[str, ArchitectureEvidence],
+    source_evidence: dict[str, IREvidence],
+) -> list[ArchitectureRelationship]:
+    """Emit inferred cross-application DEPENDS_ON from HTTP client evidence."""
+    from backend.platform.analysis.architecture.identity import map_ir_evidence
+
+    apps_by_scope: dict[str, list[ArchitectureEntity]] = defaultdict(list)
+    scopes_by_path: dict[str, set[str]] = defaultdict(set)
+    endpoints_by_scope: dict[str, list[tuple[tuple[str, ...], ArchitectureEntity]]] = (
+        defaultdict(list)
+    )
+
+    for entity in entities:
+        scope = entity.metadata.get("application_namespace")
+        if not isinstance(scope, str):
+            continue
+        if entity.kind in {
+            ArchitectureEntityKind.APPLICATION,
+            ArchitectureEntityKind.FRONTEND_APPLICATION,
+        }:
+            apps_by_scope[scope].append(entity)
+        elif entity.kind == ArchitectureEntityKind.ENDPOINT:
+            raw_path = entity.metadata.get("path")
+            if isinstance(raw_path, str):
+                segs = _normalize_api_route(raw_path)
+                if segs:
+                    endpoints_by_scope[scope].append((segs, entity))
+        for eid in entity.evidence_ids:
+            ev = evidence.get(eid)
+            if ev is not None:
+                scopes_by_path[ev.path].add(scope)
+
+    unique_apps = {
+        sc: items[0] for sc, items in apps_by_scope.items() if len(items) == 1
+    }
+    if len(unique_apps) < 2:
+        return []
+
+    calls_by_scope: dict[str, list[tuple[ArchitectureEvidence, IREvidence]]] = (
+        defaultdict(list)
+    )
+    base_paths_by_scope: dict[str, set[str]] = defaultdict(set)
+    route_prefixes_by_scope: dict[str, set[str]] = defaultdict(set)
+    for ir_ev in sorted(source_evidence.values(), key=lambda item: item.evidence_key):
+        if ir_ev.source_record_type != "manifest_fact":
+            continue
+        mtype = ir_ev.metadata.get("manifest_type")
+        if mtype == "api_route_prefix":
+            owners = scopes_by_path.get(ir_ev.path, set())
+            if len(owners) == 1:
+                owner_scope = next(iter(owners))
+                raw_prefix = ir_ev.metadata.get("name")
+                if isinstance(raw_prefix, str) and raw_prefix.startswith("/"):
+                    route_prefixes_by_scope[owner_scope].add(raw_prefix.rstrip("/"))
+            continue
+        if mtype != "http_client_call":
+            continue
+        lower_path = ir_ev.path.lower()
+        if any(
+            tok in lower_path
+            for tok in ("/tests/", "/test/", "/__tests__/", ".test.", ".spec.")
+        ):
+            continue
+        owners = scopes_by_path.get(ir_ev.path, set())
+        if len(owners) != 1:
+            continue
+        owner_scope = next(iter(owners))
+        if owner_scope not in unique_apps:
+            continue
+        mapped_ev = map_ir_evidence(document.snapshot_id, ir_ev)
+        calls_by_scope[owner_scope].append((mapped_ev, ir_ev))
+        if ir_ev.metadata.get("scope") == "url_template" and (
+            ir_ev.metadata.get("version")
+            or str(ir_ev.metadata.get("name", "")).startswith("/api/")
+        ):
+            raw_base = ir_ev.metadata.get("name")
+            if isinstance(raw_base, str) and raw_base.startswith("/"):
+                base_paths_by_scope[owner_scope].add(raw_base.rstrip("/"))
+
+    output: list[ArchitectureRelationship] = []
+    for src_scope in sorted(calls_by_scope):
+        src_app = unique_apps[src_scope]
+        client_evs = calls_by_scope[src_scope]
+        base_paths = base_paths_by_scope.get(src_scope, set())
+        scores: list[tuple[int, str, set[str], dict[str, ArchitectureEvidence]]] = []
+        for tgt_scope, tgt_app in sorted(unique_apps.items()):
+            if (
+                tgt_scope == src_scope
+                or tgt_app.kind != ArchitectureEntityKind.APPLICATION
+            ):
+                continue
+            tgt_endpoints = endpoints_by_scope.get(tgt_scope, ())
+            if not tgt_endpoints:
+                continue
+            tgt_prefixes = sorted(
+                route_prefixes_by_scope.get(tgt_scope, ()),
+                key=lambda p: (-len(p), p),
+            )
+            matched_call_ids: set[str] = set()
+            matched_ev_ids: set[str] = set()
+            new_ev_map: dict[str, ArchitectureEvidence] = {}
+            prefix_bonus = 0
+            for ev, _ in client_evs:
+                raw_call = ev.metadata.get("name")
+                if not isinstance(raw_call, str):
+                    continue
+                candidate_paths = [raw_call]
+                for bp in sorted(base_paths):
+                    if bp and not raw_call.startswith(bp):
+                        candidate_paths.append(f"{bp}{raw_call}")
+                # Strip mounted router prefixes owned by tgt_scope
+                # (e.g. /api/v1, /analyses).
+                expanded_cands: list[tuple[str, bool]] = [
+                    (c, False) for c in candidate_paths
+                ]
+                for c in candidate_paths:
+                    cur = c
+                    stripped_any = False
+                    for _ in range(2):
+                        matched_pref = next(
+                            (p for p in tgt_prefixes if cur.startswith(f"{p}/")),
+                            None,
+                        )
+                        if matched_pref is None:
+                            break
+                        cur = cur[len(matched_pref) :]
+                        stripped_any = True
+                        if len(cur) >= 2:
+                            expanded_cands.append((cur, True))
+                    if (
+                        stripped_any
+                        and len(cur) >= 2
+                        and (cur, True) not in expanded_cands
+                    ):
+                        expanded_cands.append((cur, True))
+                for cand, used_prefix in expanded_cands:
+                    c_segs = _normalize_api_route(cand)
+                    hits = [
+                        ep
+                        for ep_segs, ep in tgt_endpoints
+                        if _route_matches(c_segs, ep_segs)
+                    ]
+                    if hits:
+                        matched_call_ids.add(ev.logical_id)
+                        matched_ev_ids.add(ev.logical_id)
+                        new_ev_map[ev.logical_id] = ev
+                        if used_prefix:
+                            prefix_bonus += 1
+                        for ep in hits:
+                            matched_ev_ids.update(ep.evidence_ids)
+                        break
+            if matched_call_ids:
+                scores.append(
+                    (
+                        len(matched_call_ids) + prefix_bonus,
+                        tgt_scope,
+                        matched_ev_ids,
+                        new_ev_map,
+                    )
+                )
+        if not scores:
+            continue
+        scores.sort(key=lambda item: (-item[0], item[1]))
+        top_score, winner_scope, winner_evs, winner_new_ev = scores[0]
+        if len(scores) > 1 and scores[1][0] == top_score:
+            # Ambiguous tie across multiple backend applications: fail closed.
+            continue
+        for eid, ev_obj in winner_new_ev.items():
+            evidence.setdefault(eid, ev_obj)
+        output.append(
+            _relationship(
+                document,
+                kind=ArchitectureRelationshipKind.DEPENDS_ON,
+                source_logical_id=src_app.logical_id,
+                target_logical_id=unique_apps[winner_scope].logical_id,
+                status=ArchitectureFactStatus.INFERRED,
+                evidence_ids=tuple(sorted(winner_evs)),
+                source_ir_keys=(),
+                rule_id="m4.relationship.cross_application_client_evidence.v1",
+            )
+        )
     return output
 
 

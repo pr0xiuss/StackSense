@@ -113,7 +113,7 @@ class DiagramRoute(APIRoute):
                 limits = get_diagram_limits()
                 request.state.diagram_deadline = monotonic() + (
                     limits.build_seconds
-                    if request.url.path.endswith("/local-preview")
+                    if request.url.path.endswith(("/local-preview", "/local-spec"))
                     else (
                         limits.view_seconds
                         if request.method == "POST"
@@ -311,6 +311,58 @@ def template_status(
     generation_id: UUID | None = None,
 ) -> DiagramSummary:
     return summary(access, template, factory, runtime, generation_id)
+
+
+@router.get(PREFIX + "/{template}/local-spec")
+def local_spec(template: DiagramTemplate, access: A) -> dict[str, Any]:
+    """Build an unpublished development spec without laying out the full graph."""
+    from backend.platform.config import get_settings
+
+    if (
+        not get_settings().stacksense_local_diagrams
+        or get_settings().app_env != "development"
+    ):
+        raise ValueError("diagram_not_found")
+    from backend.platform.dependency_injection import get_database_settings
+    from backend.platform.diagrams.local_layout import build_local_spec
+
+    spec = build_local_spec(
+        access.record, template, get_database_settings().database_url.get_secret_value()
+    )
+    return {"mode": "local_unpublished", "spec": spec.model_dump(mode="json")}
+
+
+async def local_spec_body(request: Request) -> DiagramViewRequest:
+    try:
+        return DiagramViewRequest.from_bytes(await request.body(), max_bytes=131072)
+    except ValueError as exc:
+        raise ValueError("diagram_input_invalid") from exc
+
+
+@router.post(PREFIX + "/{template}/local-spec")
+def local_scoped_spec(
+    template: DiagramTemplate,
+    view: Annotated[DiagramViewRequest, Depends(local_spec_body)],
+    access: A,
+) -> dict[str, Any]:
+    """Build a bounded, exact-version local view using the existing C2 request."""
+    from backend.platform.config import get_settings
+
+    if (
+        not get_settings().stacksense_local_diagrams
+        or get_settings().app_env != "development"
+    ):
+        raise ValueError("diagram_not_found")
+    from backend.platform.dependency_injection import get_database_settings
+    from backend.platform.diagrams.local_layout import build_local_spec
+
+    spec = build_local_spec(
+        access.record,
+        template,
+        get_database_settings().database_url.get_secret_value(),
+        view,
+    )
+    return {"mode": "local_unpublished", "spec": spec.model_dump(mode="json")}
 
 
 @router.get(PREFIX + "/{template}/local-preview")

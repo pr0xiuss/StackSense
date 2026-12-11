@@ -112,6 +112,41 @@ def test_local_preview_is_development_only_and_unpublished(boundary, monkeypatch
     assert response.json()["mode"] == "local_unpublished"
     assert response.json()["svg_base64"] == "PHN2Zy8+"
     assert response.json()["spec"]["semantic_digest"] == value.spec.semantic_digest
+    monkeypatch.setattr(local_layout, "build_local_spec", lambda *args: value.spec)
+    spec_response = client.get(
+        base + "/local-spec", params={"project_id": str(record.project_id)}
+    )
+    assert spec_response.status_code == 200
+    assert spec_response.json() == {
+        "mode": "local_unpublished",
+        "spec": value.spec.model_dump(mode="json"),
+    }
+    view = {
+        "root_ids": [],
+        "entity_kinds": [],
+        "statuses": [],
+        "relationship_kinds": [],
+        "include_contains": False,
+        "depth": 1,
+        "direction": "outgoing",
+        "collapsed_group_ids": [],
+        "selected_entity_ids": [],
+    }
+    scoped_response = client.post(
+        base + "/local-spec", params={"project_id": str(record.project_id)}, json=view
+    )
+    assert scoped_response.status_code == 200
+    assert (
+        scoped_response.json()["spec"]["semantic_digest"] == value.spec.semantic_digest
+    )
+    assert (
+        client.post(
+            base + "/local-spec",
+            params={"project_id": str(record.project_id)},
+            json={**view, "depth": 999},
+        ).status_code
+        == 422
+    )
     monkeypatch.setattr(
         config,
         "get_settings",
@@ -120,6 +155,20 @@ def test_local_preview_is_development_only_and_unpublished(boundary, monkeypatch
     assert (
         client.get(
             base + "/local-preview", params={"project_id": str(record.project_id)}
+        ).status_code
+        == 404
+    )
+    assert (
+        client.get(
+            base + "/local-spec", params={"project_id": str(record.project_id)}
+        ).status_code
+        == 404
+    )
+    assert (
+        client.post(
+            base + "/local-spec",
+            params={"project_id": str(record.project_id)},
+            json=view,
         ).status_code
         == 404
     )

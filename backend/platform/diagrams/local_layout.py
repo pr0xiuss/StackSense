@@ -11,23 +11,33 @@ import shutil
 import struct
 import subprocess
 import tempfile
-from collections import OrderedDict
+from collections import OrderedDict, deque
+from collections.abc import Callable
 from pathlib import Path
 from threading import Lock
 from time import monotonic
 from types import SimpleNamespace
-from uuid import uuid4
+from typing import TYPE_CHECKING
+from uuid import UUID, uuid4
 
 from backend.platform.analysis.architecture.dto import ArchitectureVersionResponse
 from backend.platform.delivery.contracts import DiagramTemplate, ExecutionControl
 from backend.platform.diagrams.configuration import DiagramLimits
-from backend.platform.diagrams.contracts import DiagramSpec, LayoutProfile, LayoutSpec
+from backend.platform.diagrams.contracts import (
+    DiagramSpec,
+    DiagramViewRequest,
+    LayoutProfile,
+    LayoutSpec,
+)
 from backend.platform.diagrams.layout import (
     LayoutOutcome,
     LayoutRequest,
     LayoutScene,
     parse_geometry,
 )
+
+if TYPE_CHECKING:
+    from backend.platform.diagrams.builders import BuiltDiagram
 
 # Local process-only cache. Access is checked by the API before every lookup;
 # entries are never accepted generations and disappear on process restart.
@@ -38,16 +48,103 @@ _CACHE_LOCK = Lock()
 _CACHE_MAX_BYTES = 32 * 1024 * 1024
 
 
+def _overview_request(
+    limits: DiagramLimits, selected_entity_ids: tuple[UUID, ...] = ()
+) -> DiagramViewRequest:
+    return DiagramViewRequest(
+        root_ids=(),
+        entity_kinds=(),
+        statuses=(),
+        relationship_kinds=(),
+        include_contains=False,
+        depth=min(1, limits.max_depth),
+        direction="outgoing",
+        collapsed_group_ids=(),
+        selected_entity_ids=selected_entity_ids,
+    )
+
+
+def _select_overview_ids(
+    candidates: list[tuple[str, UUID]], limit: int
+) -> tuple[UUID, ...]:
+    """Deterministically share the existing C2 selection budget across kinds."""
+    buckets: dict[str, deque[UUID]] = {}
+    for kind, entity_id in sorted(candidates, key=lambda item: (item[0], str(item[1]))):
+        buckets.setdefault(kind, deque()).append(entity_id)
+    selected: list[UUID] = []
+    while len(selected) < limit and buckets:
+        for kind in tuple(buckets):
+            selected.append(buckets[kind].popleft())
+            if not buckets[kind]:
+                del buckets[kind]
+            if len(selected) == limit:
+                break
+    return tuple(sorted(selected, key=str))
+
+
+def _build_local_model(
+    record: ArchitectureVersionResponse,
+    template: DiagramTemplate,
+    database_url: str,
+    limits: DiagramLimits,
+    deadline: float,
+    checkpoint: Callable[[], None],
+    view: DiagramViewRequest | None = None,
+) -> BuiltDiagram:
+    """Build the existing bounded C2 model without invoking a layout engine."""
+    from backend.platform.diagrams.builders import build_from_source
+    from backend.platform.diagrams.model import template_rules
+    from backend.platform.diagrams.query import (
+        SourceBudget,
+        SourceEntity,
+        canonical_read_source,
+    )
+    from backend.platform.diagrams.service import canonical_scope
+
+    budget = SourceBudget(limits, deadline, checkpoint)
+    request = view
+    with canonical_read_source(database_url, budget) as source:
+        if template == DiagramTemplate.OVERVIEW and request is None:
+            scope = canonical_scope(record)
+            kinds = set(template_rules(template).default_kinds)
+            candidates = []
+            for item in source.scan("entities", scope, budget):
+                if isinstance(item, SourceEntity) and item.kind in kinds:
+                    candidates.append((item.kind.value, item.record.id))
+            request = _overview_request(
+                limits, _select_overview_ids(candidates, limits.max_selected_ids)
+            )
+        return build_from_source(
+            source, canonical_scope(record), template, budget, request=request
+        )
+
+
+def build_local_spec(
+    record: ArchitectureVersionResponse,
+    template: DiagramTemplate,
+    database_url: str,
+    view: DiagramViewRequest | None = None,
+) -> DiagramSpec:
+    """Return the exact-version local model without performing ELK layout."""
+    limits = DiagramLimits()
+    deadline = monotonic() + limits.build_seconds
+
+    def checkpoint() -> None:
+        if monotonic() >= deadline:
+            raise TimeoutError("diagram_timeout")
+
+    return _build_local_model(
+        record, template, database_url, limits, deadline, checkpoint, view
+    ).spec
+
+
 def render_local_diagram(
     record: ArchitectureVersionResponse, template: DiagramTemplate, database_url: str
 ) -> tuple[DiagramSpec, LayoutSpec, bytes]:
     """Build transient spec, layout and SVG from the exact published version."""
-    from backend.platform.diagrams.builders import build_from_source
     from backend.platform.diagrams.export import prepare_layout, svg_bytes
     from backend.platform.diagrams.fonts import DiagramFonts
     from backend.platform.diagrams.layout import LockedFile, create_layout_profile
-    from backend.platform.diagrams.query import SourceBudget, canonical_read_source
-    from backend.platform.diagrams.service import canonical_scope
 
     class Control:
         def checkpoint(self) -> None:
@@ -72,9 +169,9 @@ def render_local_diagram(
     limits = DiagramLimits()
     deadline = monotonic() + limits.build_seconds
     control = Control()
-    budget = SourceBudget(limits, deadline, control.checkpoint)
-    with canonical_read_source(database_url, budget) as source:
-        built = build_from_source(source, canonical_scope(record), template, budget)
+    built = _build_local_model(
+        record, template, database_url, limits, deadline, control.checkpoint
+    )
     root = Path(__file__).parent / "layout_runtime"
     node = shutil.which("node")
     if node is None:
@@ -100,7 +197,13 @@ def render_local_diagram(
     try:
         profile = create_layout_profile(profile_name, lock, fonts.manifest_digest())
         layout = prepare_layout(
-            built, fonts, LocalLayoutEngine(limits), profile, limits, deadline, control
+            built,
+            fonts,
+            LocalLayoutEngine(limits, overview=template == DiagramTemplate.OVERVIEW),
+            profile,
+            limits,
+            deadline,
+            control,
         )
         svg = svg_bytes(built.spec, layout, limits, control.checkpoint)
         size = len(built.spec.to_bytes()) + len(layout.to_bytes()) + len(svg)
@@ -125,8 +228,9 @@ def render_local_svg(
 class LocalLayoutEngine:
     """Run the existing bounded protocol without claiming production isolation."""
 
-    def __init__(self, limits: DiagramLimits) -> None:
+    def __init__(self, limits: DiagramLimits, *, overview: bool = False) -> None:
         self.limits = limits
+        self.overview = overview
 
     def layout(
         self,
@@ -157,7 +261,7 @@ class LocalLayoutEngine:
         with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as errors:
             try:
                 result = subprocess.run(
-                    [node, str(helper)],
+                    [node, str(helper), *(["--overview"] if self.overview else [])],
                     input=struct.pack("!I", len(payload)) + payload,
                     stdout=output,
                     stderr=errors,

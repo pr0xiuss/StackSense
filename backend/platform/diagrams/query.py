@@ -229,6 +229,7 @@ class SourceRelationship(ClosedRecord):
     target_logical_id: LogicalId
     status: Status
     evidence_ids: tuple[LogicalId, ...]
+    persistence_action_verified: bool = False
 
 
 class SourceUnresolved(ClosedRecord):
@@ -444,6 +445,17 @@ def _project(item: object) -> SourceRecord:
             evidence_ids=item.evidence_ids,
         )
     if isinstance(item, ArchitectureRelationshipResponse):
+        rule_ids = item.metadata.get("transformation_rule_ids", ())
+        persistence_action_verified = isinstance(rule_ids, (list, tuple)) and any(
+            isinstance(rule, str)
+            and (
+                rule.endswith(".explicit_persistence_write")
+                or rule.endswith(
+                    ".explicit_persistence_write.exact_cross_file_resolution"
+                )
+            )
+            for rule in rule_ids
+        )
         return SourceRelationship(
             record=RelationshipRef(
                 record_type="relationship", id=item.id, logical_id=item.logical_id
@@ -453,6 +465,7 @@ def _project(item: object) -> SourceRecord:
             target_logical_id=item.target_logical_id,
             status=Status(item.status),
             evidence_ids=item.evidence_ids,
+            persistence_action_verified=persistence_action_verified,
         )
     if isinstance(item, ArchitectureEvidenceResponse):
         return EvidenceProvenance(

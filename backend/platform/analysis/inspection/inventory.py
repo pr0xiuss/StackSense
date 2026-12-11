@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import posixpath
+import re
 from collections.abc import Iterable
 from pathlib import PurePosixPath
 from typing import Any
@@ -50,6 +51,31 @@ CONFIGURATION_FILENAMES: frozenset[str] = frozenset(
         "docker-compose.yaml",
     }
 )
+
+
+def is_compose_filename(name: str) -> bool:
+    """Recognize conventional Compose names and environment-specific variants."""
+    name = name.lower()
+    return bool(
+        re.fullmatch(
+            r"(?:compose|docker-compose)(?:\.[a-z0-9_-]+)?\.ya?ml|[a-z0-9_-]+\.compose\.ya?ml",
+            name,
+        )
+    )
+
+
+def is_kubernetes_manifest_path(path: str) -> bool:
+    """Recognize conventional workload files without treating all YAML as Kubernetes."""
+    parts = PurePosixPath(path.replace("\\", "/").lower()).parts
+    if not parts or PurePosixPath(parts[-1]).suffix not in {".json", ".yaml", ".yml"}:
+        return False
+    return bool(
+        any(part in {"k8s", "kubernetes", "manifests"} for part in parts[:-1])
+        or re.fullmatch(
+            r"(?:deployment|statefulset|daemonset|pod)\.(?:json|ya?ml)", parts[-1]
+        )
+    )
+
 
 DOCUMENTATION_EXTENSIONS: frozenset[str] = frozenset(
     {
@@ -271,6 +297,8 @@ class InventoryBuilder:
                 ArtifactCategory.DATABASE_ARTIFACTS,
             )
             or name_lower in CONFIGURATION_FILENAMES
+            or is_compose_filename(name_lower)
+            or is_kubernetes_manifest_path(norm_path)
         ):
             role = ArtifactAnalysisRole.CONFIGURATION
             outcome = ArtifactProcessingOutcome.NOT_PROCESSED

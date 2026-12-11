@@ -133,6 +133,23 @@ router.get(
 );
 
 router.get(
+  '/diagrams/:template/local-spec',
+  validateVersionIdParam,
+  validateDiagramTemplateParam,
+  validateExactProjectOnlyQuery,
+  intelligenceController.getLocalDiagramSpec
+);
+
+router.post(
+  '/diagrams/:template/local-spec',
+  validateVersionIdParam,
+  validateDiagramTemplateParam,
+  validateExactProjectOnlyQuery,
+  validateDiagramViewBody,
+  intelligenceController.getLocalDiagramSpec
+);
+
+router.get(
   '/diagrams/:template/local-preview',
   validateVersionIdParam,
   validateDiagramTemplateParam,

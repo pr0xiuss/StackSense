@@ -257,6 +257,11 @@ class TemplateRules:
                 "conditional_kinds": sorted(self.conditional_kinds),
                 "default_relationships": sorted(self.default_relationships),
                 "optional_relationships": sorted(self.optional_relationships),
+                **(
+                    {"persistence_policy": "explicit_write_v2"}
+                    if self.template == DiagramTemplate.DATA_FLOW
+                    else {}
+                ),
                 "contains_is_dependency": self.contains_is_dependency,
                 "selection_policy": selection_policy,
             },
@@ -358,7 +363,7 @@ def template_rules(template: DiagramTemplate) -> TemplateRules:
                 Kind.EXTERNAL_API,
             ),
             (),
-            (Rel.PERSISTS_TO, Rel.PRODUCES, Rel.CONSUMES, Rel.CALLS, Rel.ROUTES_TO),
+            (Rel.PERSISTS_TO, Rel.PRODUCES, Rel.CONSUMES),
             (Rel.CONNECTS_TO,),
         )
     raise ValueError("unsupported diagram template")

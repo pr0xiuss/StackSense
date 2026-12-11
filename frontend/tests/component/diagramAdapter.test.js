@@ -7,6 +7,8 @@ describe('pure supplied-geometry adapter', () => {
     const result = toReactFlow(value.spec, value.layout);
     expect(result.nodes).toHaveLength(value.spec.nodes.length + value.spec.groups.length);
     expect(result.edges.map(e => e.id)).toEqual(value.spec.edges.map(e => e.id));
+    expect(result.edges.every(e => e.zIndex === 1)).toBe(true);
+    expect(result.nodes.every(n => n.zIndex === (n.type === 'diagramGroup' ? 0 : 2))).toBe(true);
     const boxes = new Map([...value.layout.nodes, ...value.layout.groups].map(n => [n.id, n.box]));
     for (const node of result.nodes) {
       const parent = boxes.get(node.parentId) || { x: 0, y: 0 };

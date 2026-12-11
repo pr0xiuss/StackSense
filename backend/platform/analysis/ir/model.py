@@ -126,7 +126,6 @@ _UNSAFE_HOST_PATH_RE = re.compile(
     r"|(?:^/(?:home|Users|var|tmp|etc|usr|opt|root|bin|sbin|dev|proc|sys)/)"
     r"|(?:^\\\\(?:\?\\|[^\\]+\\[^\\]+))"
     r"|(?:^//(?:\?//|[^/]+/[^/]+))",
-    re.IGNORECASE,
 )
 
 _SENSITIVE_KEY_RE = re.compile(

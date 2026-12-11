@@ -18,7 +18,10 @@ from backend.platform.analysis.architecture.model import (
     ArchitectureDocument,
     ValidatedArchitectureModel,
 )
-from backend.platform.analysis.architecture.persistence import architecture_resource_id
+from backend.platform.analysis.architecture.persistence import (
+    _plain_mapping,
+    architecture_resource_id,
+)
 from backend.platform.analysis.architecture.repository import (
     ArchitecturePublicationRepository,
     ArchitectureVersionRecord,
@@ -157,6 +160,7 @@ class ArchitectureQueryService:
         offset: int,
         kind: str | None = None,
         status: str | None = None,
+        search: str | None = None,
     ) -> ArchitectureCollectionResponse:
         page = self._repository.list_published_entities(
             version_id,
@@ -165,6 +169,7 @@ class ArchitectureQueryService:
             offset=offset,
             kind=kind,
             status=status,
+            search=search,
         )
         self._require_page_version(version_id, project_id)
         items = [
@@ -177,7 +182,7 @@ class ArchitectureQueryService:
                 status=item.status.value,
                 evidence_ids=item.evidence_ids,
                 source_ir_keys=item.source_ir_keys,
-                metadata=dict(item.metadata),
+                metadata=_plain_mapping(item.metadata),
             )
             for item in page.items
         ]
@@ -198,7 +203,7 @@ class ArchitectureQueryService:
             status=item.status.value,
             evidence_ids=item.evidence_ids,
             source_ir_keys=item.source_ir_keys,
-            metadata=dict(item.metadata),
+            metadata=_plain_mapping(item.metadata),
         )
 
     def list_relationships(
@@ -232,7 +237,7 @@ class ArchitectureQueryService:
                 status=item.status.value,
                 evidence_ids=item.evidence_ids,
                 source_ir_keys=item.source_ir_keys,
-                metadata=dict(item.metadata),
+                metadata=_plain_mapping(item.metadata),
             )
             for item in page.items
         ]
@@ -260,13 +265,15 @@ class ArchitectureQueryService:
                 artifact_id=item.artifact_id,
                 source_fact_key=item.source_fact_key,
                 source_range=(
-                    None if item.source_range is None else dict(item.source_range)
+                    None
+                    if item.source_range is None
+                    else _plain_mapping(item.source_range)
                 ),
                 producer_id=item.producer_id,
                 producer_version=item.producer_version,
                 strength=item.strength.value,
                 polarity=item.polarity.value,
-                metadata=dict(item.metadata),
+                metadata=_plain_mapping(item.metadata),
             )
             for item in page.items
         ]
@@ -290,7 +297,7 @@ class ArchitectureQueryService:
                 status=item.status.value,
                 evidence_ids=item.evidence_ids,
                 candidate_references=item.candidate_references,
-                metadata=dict(item.metadata),
+                metadata=_plain_mapping(item.metadata),
             )
             for item in page.items
         ]
@@ -310,7 +317,7 @@ class ArchitectureQueryService:
                 conflict_type=item.conflict_type,
                 subject_key=item.subject_key,
                 evidence_ids=item.evidence_ids,
-                details=dict(item.details),
+                details=_plain_mapping(item.details),
             )
             for item in page.items
         ]

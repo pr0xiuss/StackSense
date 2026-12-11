@@ -251,31 +251,31 @@ export default function AnalysisDetailPage({ projectId, repositoryId, analysisId
                       <div className="revision-summary-row">
                         <span className="revision-summary-label">Analyzed Files</span>
                         <span className="revision-summary-val">
-                          {analysis.completeness?.analyzed_files_count?.toLocaleString() ?? 0}
+                          {analysis.completeness?.analyzed_files_count?.toLocaleString() ?? 'Unavailable'}
                         </span>
                       </div>
                       <div className="revision-summary-row">
                         <span className="revision-summary-label">Unsupported Files</span>
                         <span className="revision-summary-val">
-                          {analysis.completeness?.unsupported_files_count?.toLocaleString() ?? 0}
+                          {analysis.completeness?.unsupported_files_count?.toLocaleString() ?? 'Unavailable'}
                         </span>
                       </div>
                       <div className="revision-summary-row">
                         <span className="revision-summary-label">Failed Files</span>
                         <span className="revision-summary-val">
-                          {analysis.completeness?.failed_files_count?.toLocaleString() ?? 0}
+                          {analysis.completeness?.failed_files_count?.toLocaleString() ?? 'Unavailable'}
                         </span>
                       </div>
                       <div className="revision-summary-row">
                         <span className="revision-summary-label">Excluded Files</span>
                         <span className="revision-summary-val">
-                          {analysis.completeness?.excluded_files_count?.toLocaleString() ?? 0}
+                          {analysis.completeness?.excluded_files_count?.toLocaleString() ?? 'Unavailable'}
                         </span>
                       </div>
                       <div className="revision-summary-row">
                         <span className="revision-summary-label">Partial Completion</span>
                         <span className="revision-summary-val">
-                          {analysis.completeness?.is_partial ? 'Yes (Partial Scope)' : 'No (Full Coverage)'}
+                          {analysis.completeness?.is_partial == null ? 'Unavailable' : analysis.completeness.is_partial ? 'Yes (Partial Scope)' : 'No (Full Coverage)'}
                         </span>
                       </div>
                     </div>

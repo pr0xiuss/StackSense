@@ -265,6 +265,21 @@ const intelligenceController = {
   /**
    * 10. GET /api/v1/architecture-versions/:versionId/diagrams/:template
    */
+  async getLocalDiagramSpec(req, res, next) {
+    try {
+      const projectId = req.validatedQuery.project_id;
+      const access = await projectAuthorization.requireAccess(projectId, req.user.id);
+      const { status, body } = await analysisGatewayService.request({
+        method: req.method,
+        path: `/architecture-versions/${encodeURIComponent(req.params.versionId)}/diagrams/${encodeURIComponent(req.params.template)}/local-spec`,
+        query: req.validatedQuery, body: req.method === 'POST' ? req.body : undefined, user: req.user, role: String(access.role).toUpperCase(),
+        projectId, correlationId: req.headers['x-correlation-id'], responseMode: 'intelligence',
+        clientReq: req, clientRes: res, timeoutMs: 180000, maxBytes: 45000000,
+      });
+      return res.status(status).json(body);
+    } catch (err) { next(err); }
+  },
+
   async getLocalDiagramPreview(req, res, next) {
     try {
       const projectId = req.validatedQuery.project_id;

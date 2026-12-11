@@ -2,13 +2,26 @@
  * Styles for Unified Repository Intelligence Workspace (M6)
  */
 
+.intelligence-shell { display: flex; min-height: 100vh; background: #0a131f; }
+.intelligence-sidebar { width: 220px; flex: 0 0 220px; display: flex; flex-direction: column; padding: 22px 14px; gap: 24px; border-right: 1px solid #1f3348; background: #0a1522; color: #d9e7f5; }
+.intelligence-sidebar-brand { color: #f5f9ff; font-weight: 750; font-size: 19px; text-decoration: none; padding: 0 10px; }
+.intelligence-sidebar-brand span { color: #42c7ff; font-size: 25px; }
+.intelligence-sidebar nav { display: grid; gap: 5px; }
+.intelligence-sidebar nav a, .intelligence-sidebar nav button { display: flex; align-items: center; gap: 12px; padding: 10px 12px; color: #a9bdd2; background: none; border: 0; border-radius: 8px; text-align: left; text-decoration: none; font: inherit; cursor: pointer; }
+.intelligence-sidebar nav a span, .intelligence-sidebar nav button span { width: 18px; color: #8db0d2; text-align: center; }
+.intelligence-sidebar nav a:hover, .intelligence-sidebar nav button:hover, .intelligence-sidebar nav button.active { color: #ecf7ff; background: #18344e; }
+.intelligence-sidebar-label { padding: 15px 12px 3px; color: #708ba6; font-size: 11px; text-transform: uppercase; letter-spacing: .08em; }
+.intelligence-sidebar-context { margin-top: auto; display: grid; gap: 4px; padding: 12px; border: 1px solid #29435b; border-radius: 9px; background: #112336; overflow-wrap: anywhere; }
+.intelligence-sidebar-context span { color: #8da6bf; font-size: 12px; }
 .intelligence-page {
   padding: 24px;
-  max-width: 1440px;
+  width: 100%;
+  max-width: 1800px;
   margin: 0 auto;
   color: var(--text-primary, #edf3fc);
   min-height: calc(100vh - 70px);
 }
+@media (max-width: 1000px) { .intelligence-sidebar { display: none; } .intelligence-page { padding: 16px; } }
 
 .intelligence-header {
   margin-bottom: 24px;

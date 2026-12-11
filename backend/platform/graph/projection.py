@@ -62,6 +62,17 @@ METADATA_STRING_FIELDS: Final[frozenset[str]] = frozenset(
         "dependency_name",
         "identity_anchor",
         "promotion_rule_id",
+        "configuration_alias",
+        "evidence_basis",
+        "identity_resolution_status",
+        "infrastructure_technology",
+        "deployment_service",
+        "identity_basis",
+        "broker_protocol",
+        "caller_path",
+        "broker_logical_id",
+        "queue_name",
+        "role_inference_rule_id",
     }
 )
 
@@ -70,6 +81,10 @@ METADATA_BOOLEAN_FIELDS: Final[frozenset[str]] = frozenset(
         "manifest_declared",
         "source_referenced",
         "usage_evidence",
+        "client_reference_evidence",
+        "environment_can_override",
+        "runtime_observed",
+        "shared_across_applications",
     }
 )
 
@@ -77,11 +92,26 @@ METADATA_STRING_LIST_FIELDS: Final[frozenset[str]] = frozenset(
     {
         "role_inference_signals",
         "transformation_rule_ids",
+        "consumer_paths",
+        "producer_paths",
+        "task_names",
+        "application_namespaces",
+    }
+)
+
+METADATA_JSON_FIELDS: Final[frozenset[str]] = frozenset(
+    {
+        "evidence_ids_by_binding",
+        "evidence_ids_by_scope",
+        "celery_worker_bindings",
     }
 )
 
 ALL_ALLOWED_METADATA_FIELDS: Final[frozenset[str]] = (
-    METADATA_STRING_FIELDS | METADATA_BOOLEAN_FIELDS | METADATA_STRING_LIST_FIELDS
+    METADATA_STRING_FIELDS
+    | METADATA_BOOLEAN_FIELDS
+    | METADATA_STRING_LIST_FIELDS
+    | METADATA_JSON_FIELDS
 )
 
 HOST_PATH_SIGNATURES: Final[tuple[str, ...]] = (
@@ -484,6 +514,16 @@ def validate_route_path(field_name: str, value: Any) -> str:
     return val
 
 
+def _to_json_safe(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return {k: _to_json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_to_json_safe(item) for item in value]
+    if isinstance(value, (set, frozenset)):
+        return sorted(_to_json_safe(item) for item in value)
+    return value
+
+
 def normalize_metadata(
     raw_metadata: Mapping[str, Any],
     *,
@@ -499,7 +539,7 @@ def normalize_metadata(
         )
 
     try:
-        raw_dict = dict(raw_metadata)
+        raw_dict = _to_json_safe(dict(raw_metadata))
         raw_bytes = json.dumps(raw_dict, ensure_ascii=False).encode("utf-8")
     except TypeError, ValueError:
         raise ProjectionMetadataError(
@@ -598,6 +638,27 @@ def normalize_metadata(
                     )
                 normalized_list.append(item_norm)
             normalized[prop_name] = normalized_list
+
+        elif key_norm in METADATA_JSON_FIELDS:
+            if not isinstance(val, (Mapping, list, tuple)):
+                raise ProjectionMetadataError(
+                    f"metadata field '{key_norm}' must be a mapping or sequence",
+                    code="projection_metadata_invalid",
+                )
+            encoded = json.dumps(
+                _to_json_safe(val),
+                sort_keys=True,
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
+            _check_no_nul(key_norm, encoded)
+            _check_no_control_chars(key_norm, encoded)
+            if len(encoded.encode("utf-8")) > max_string_bytes:
+                raise ProjectionCapacityExceededError(
+                    f"metadata json for '{key_norm}' exceeds limit",
+                    code="projection_capacity_exceeded",
+                )
+            normalized[prop_name] = encoded
 
     return normalized
 

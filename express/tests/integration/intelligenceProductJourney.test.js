@@ -122,6 +122,29 @@ describe('Intelligence Product Journey Integration Tests (Batch 3)', () => {
     expect(forbidden.status).toBe(403);
   });
 
+  it('authorizes and forwards the development spec-only request', async () => {
+    upstreamResponseHandler = (req, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ mode: 'local_unpublished', spec: { semantic_digest: 'digest' } }));
+    };
+    const url = `/api/v1/architecture-versions/${versionId}/diagrams/system_overview/local-spec?project_id=${project._id}`;
+    const response = await request(app).get(url).set('x-user-id', viewerId);
+    expect(response.status).toBe(200);
+    expect(response.body.spec.semantic_digest).toBe('digest');
+    expect(receivedRequests[0].url).toContain('/diagrams/system_overview/local-spec');
+    const forbidden = await request(app).get(url).set('x-user-id', outsiderId);
+    expect(forbidden.status).toBe(403);
+    const invalid = await request(app).get(`${url}&extra=1`).set('x-user-id', viewerId);
+    expect(invalid.status).toBe(422);
+    const view = { root_ids: [crypto.randomUUID()], depth: 1 };
+    const scoped = await request(app).post(url).set('x-user-id', viewerId).send(view);
+    expect(scoped.status).toBe(200);
+    expect(receivedRequests.at(-1).method).toBe('POST');
+    expect(receivedRequests.at(-1).body).toEqual(view);
+    const forbiddenScoped = await request(app).post(url).set('x-user-id', outsiderId).send(view);
+    expect(forbiddenScoped.status).toBe(403);
+  });
+
   it('successfully executes the full intelligence journey from delivery to report download', async () => {
     // 1. Delivery Status
     upstreamResponseHandler = (req, res) => {

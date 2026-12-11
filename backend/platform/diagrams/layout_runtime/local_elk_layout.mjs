@@ -87,7 +87,7 @@ function write(response) {
 async function layout(r) {
   const simple = r.profile.id === 'simple_layered_v1';
   const options = {
-    'elk.algorithm':'layered', 'elk.direction':'DOWN', 'elk.randomSeed':'42',
+    'elk.algorithm':'layered', 'elk.direction': ['dependency_layered_v1','static_flow_v1'].includes(r.profile.id) ? 'RIGHT' : 'DOWN', 'elk.randomSeed':'42',
     'elk.edgeRouting': simple ? 'POLYLINE':'ORTHOGONAL',
     'elk.hierarchyHandling':'INCLUDE_CHILDREN', 'elk.spacing.nodeNode':'40',
     'elk.layered.spacing.nodeNodeBetweenLayers':'60',
@@ -96,6 +96,14 @@ async function layout(r) {
     // Normalize their routes/labels to root coordinates before shelf packing.
     'elk.json.edgeCoords':'ROOT',
   };
+  // A bounded number of nodes per layer keeps an overview's unrelated
+  // services from becoming a single unmanageably wide row. This affects
+  // layout only: it adds neither nodes nor relationships.
+  if (process.argv[2] === '--overview') {
+    options['elk.layered.layering.strategy'] = 'COFFMAN_GRAHAM';
+    options['elk.layered.layering.coffmanGraham.layerBound'] = '2';
+    options['elk.aspectRatio'] = '1.2';
+  }
   const children = new Map(r.nodes.map(n=>[n.id, []]));
   const roots = [];
   for (const n of [...r.nodes].sort((a,b)=>cmp(a.id,b.id))) {

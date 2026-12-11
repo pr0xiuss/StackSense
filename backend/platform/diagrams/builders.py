@@ -356,7 +356,9 @@ class _Build:
         interactions = [
             e
             for e in self.data.relationships
-            if e.kind in self.allowed and e.kind != Rel.CONTAINS
+            if e.kind in self.allowed
+            and e.kind != Rel.CONTAINS
+            and self._flow_eligible(e)
         ]
         if self.template == Template.OVERVIEW:
             for edge in interactions:
@@ -412,6 +414,10 @@ class _Build:
                 for k in (e.source_logical_id, e.target_logical_id)
             }
             core |= self.required
+        # An explicitly requested canonical root remains inspectable even when
+        # its kind is outside the template's default overview. This does not
+        # expand the default view or invent any relationships.
+        core |= self.required
         if self.request.entity_kinds:
             core = {
                 k for k in core if self.entities[k].kind in self.request.entity_kinds
@@ -419,6 +425,16 @@ class _Build:
         if self.request.statuses:
             core = {k for k in core if self.entities[k].status in self.request.statuses}
         return core
+
+    def _flow_eligible(self, edge: SourceRelationship) -> bool:
+        # Historical P3 models could label a database dependency as persistence
+        # without recording an actual read/write action. Do not present such a
+        # record as data movement; it remains available in the canonical model.
+        return not (
+            self.template == Template.DATA_FLOW
+            and edge.kind == Rel.PERSISTS_TO
+            and not edge.persistence_action_verified
+        )
 
     def omit(self, ref: Ref, reason: OmissionReason) -> None:
         self.omitted[(ref.record_type, ref.id)] = OmittedRecord(
@@ -444,7 +460,11 @@ class _Build:
             )
             if self.template == Template.DATA_FLOW:
                 for edge in self.data.relationships:
-                    if edge.kind in self.allowed and edge.kind != Rel.CONTAINS:
+                    if (
+                        edge.kind in self.allowed
+                        and edge.kind != Rel.CONTAINS
+                        and self._flow_eligible(edge)
+                    ):
                         adjacency[edge.source_logical_id].add(edge.target_logical_id)
                         adjacency[edge.target_logical_id].add(edge.source_logical_id)
         seeds = self.required or (
@@ -868,8 +888,28 @@ class _Build:
                         if chosen == parent:
                             members.add(child)
                             queue.append(child)
-                if len(members & selected) > 1:
-                    member_keys = tuple(sorted(members & self.eligible))
+                if self.template == Template.OVERVIEW:
+                    infra_targets = {
+                        k
+                        for k in selected
+                        if self.entities[k].kind in (PERSISTENCE | EXTERNAL)
+                    }
+                    infra_sources = {
+                        edge.source_logical_id
+                        for edge in self.data.relationships
+                        if edge.kind in self.allowed
+                        and edge.kind != Rel.CONTAINS
+                        and self._flow_eligible(edge)
+                        and edge.target_logical_id in infra_targets
+                        and self.owners[edge.source_logical_id] == key
+                        and edge.source_logical_id not in self.eligible
+                    }
+                else:
+                    infra_sources = set()
+                if len(members & selected) > 1 or infra_sources:
+                    member_keys = tuple(
+                        sorted((members & self.eligible) | infra_sources)
+                    )
                     if (
                         candidate_members + len(member_keys)
                         > self.limits.max_group_members
@@ -993,7 +1033,7 @@ class _Build:
             a, b = mapped.get(edge.source_logical_id), mapped.get(
                 edge.target_logical_id
             )
-            if edge.kind not in self.allowed:
+            if edge.kind not in self.allowed or not self._flow_eligible(edge):
                 self.omit(
                     edge.record,
                     "filter" if self.request.relationship_kinds else "granularity",

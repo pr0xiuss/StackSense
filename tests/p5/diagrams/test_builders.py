@@ -7,6 +7,7 @@ from uuid import UUID
 
 import pytest
 
+from backend.platform.analysis.architecture.dto import ArchitectureRelationshipResponse
 from backend.platform.analysis.architecture.model import (
     ArchitectureEntityKind as K,
 )
@@ -26,6 +27,7 @@ from backend.platform.delivery.contracts import DiagramTemplate as T
 from backend.platform.diagrams.builders import BUILDERS, build_from_source
 from backend.platform.diagrams.configuration import DiagramLimits
 from backend.platform.diagrams.contracts import (
+    DiagramSpec,
     DiagramViewRequest,
     EntityRef,
     EvidenceProvenance,
@@ -40,6 +42,7 @@ from backend.platform.diagrams.query import (
     SourceEntity,
     SourceRelationship,
     SourceUnresolved,
+    _project,
 )
 from backend.platform.diagrams.validation import DiagramValidator
 from tests.p5.diagrams.conftest import completeness, scope
@@ -70,6 +73,7 @@ def relation(n, source, target, kind=R.CALLS, *, status=Status.CONFIRMED, eviden
         target_logical_id=target.record.logical_id,
         status=status,
         evidence_ids=evidence,
+        persistence_action_verified=kind == R.PERSISTS_TO,
     )
 
 
@@ -242,6 +246,13 @@ def test_overview_selects_architectural_boundaries_not_frontend_flood():
     }
 
 
+@pytest.mark.parametrize("template", list(T))
+def test_explicit_canonical_root_outside_default_kind_remains_inspectable(template):
+    subject = entity(501, K.LIBRARY)
+    result = build(data((subject,), ()), template, request=request(roots=(subject,)))
+    assert subject.record.id in {node.entity.id for node in result.spec.nodes}
+
+
 def test_component_preserves_python_js_and_canonical_multiple_parents_and_cycle():
     a, b, child, x, y = (
         entity(1, K.APPLICATION),
@@ -354,6 +365,60 @@ def test_connectivity_is_opt_in_and_dependencies_never_become_flows():
     result = build(source, T.DATA_FLOW, request=request(relations=(R.CONNECTS_TO,)))
     assert result.spec.edges[0].label == "connectivity only"
     assert result.spec.view.connectivity_overlay is True
+
+
+def test_static_calls_and_routes_are_not_presented_as_data_flows():
+    a, b = entity(1), entity(2)
+    source = data(
+        (a, b),
+        (relation(1, a, b, R.CALLS), relation(2, a, b, R.ROUTES_TO)),
+    )
+    result = build(source, T.DATA_FLOW)
+    assert not result.spec.edges
+    assert result.spec.view.no_flow_reason == "no_established_data_flow"
+
+
+def test_legacy_unverified_persistence_is_not_presented_as_data_flow():
+    service, database = entity(1), entity(2, K.DATABASE)
+    legacy = relation(1, service, database, R.PERSISTS_TO).model_copy(
+        update={"persistence_action_verified": False}
+    )
+    assert not build(data((service, database), (legacy,)), T.DATA_FLOW).spec.edges
+    assert build(data((service, database), (legacy,)), T.OVERVIEW).spec.edges
+
+
+def test_canonical_persistence_projection_requires_explicit_action_rule():
+    def project(rule):
+        return _project(
+            ArchitectureRelationshipResponse(
+                id=UUID(int=123),
+                logical_id="relationship:123",
+                kind="persists_to",
+                source_logical_id="source",
+                target_logical_id="target",
+                status="confirmed",
+                evidence_ids=(),
+                source_ir_keys=(),
+                metadata={"transformation_rule_ids": [rule]},
+            )
+        )
+
+    assert not project(
+        "m4.relationship.dependency.persists_to"
+    ).persistence_action_verified
+    # The earlier marker did not distinguish reads from writes.
+    assert not project(
+        "m4.relationship.dependency.explicit_persistence_action"
+    ).persistence_action_verified
+    assert project(
+        "m4.relationship.dependency.explicit_persistence_write"
+    ).persistence_action_verified
+    assert project(
+        "m4.relationship.dependency.explicit_persistence_write.exact_cross_file_resolution"
+    ).persistence_action_verified
+    assert not project(
+        "m4.relationship.dependency.explicit_persistence_write_unverified"
+    ).persistence_action_verified
 
 
 def test_static_interactions_never_manufacture_containment():
@@ -723,7 +788,18 @@ def test_frozen_b1_schema_accepts_builder_goldens(template):
     path = (
         Path(__file__).resolve().parents[2]
         / "fixtures/p5/diagrams"
-        / f"b2_{template.value}.json"
+        / (
+            "b2_data_flow_evidence_only.json"
+            if template == T.DATA_FLOW
+            else f"b2_{template.value}.json"
+        )
     )
     result = build(monorepo(), template)
     assert result.spec.to_bytes() == path.read_bytes().rstrip(b"\n")
+
+
+def test_legacy_data_flow_artifact_remains_parseable():
+    path = (
+        Path(__file__).resolve().parents[2] / "fixtures/p5/diagrams/b2_data_flow.json"
+    )
+    assert DiagramSpec.model_validate_json(path.read_bytes()).template == T.DATA_FLOW

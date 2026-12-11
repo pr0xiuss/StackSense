@@ -114,6 +114,18 @@ export default function RepositoryIntelligencePage({
   }
 
   return (
+    <div className="intelligence-shell">
+      <aside className="intelligence-sidebar" aria-label="Workspace navigation">
+        <a className="intelligence-sidebar-brand" href="#/projects"><span aria-hidden="true">◇</span> StackSense</a>
+        <nav>
+          <a href="#/projects"><span aria-hidden="true">▦</span> Projects</a>
+          <a href={`#/projects/${projectId}/repositories/${repositoryId}/analyses/${analysisId}`}><span aria-hidden="true">◴</span> Analysis</a>
+          <div className="intelligence-sidebar-label">Architecture</div>
+          <a href={`#/projects/${projectId}/repositories/${repositoryId}/analyses/${analysisId}/architecture/${versionId}/graph`}><span aria-hidden="true">⌘</span> Explorer</a>
+          {[['diagrams', 'Diagrams', '◈'], ['search', 'Search', '⌕'], ['knowledge', 'Knowledge', '▤'], ['reports', 'Reports', '▣']].map(([id, label, icon]) => <button key={id} type="button" className={activeTab === id ? 'active' : ''} onClick={() => handleTabChange(id)}><span aria-hidden="true">{icon}</span> {label}</button>)}
+        </nav>
+        <div className="intelligence-sidebar-context"><strong>{repository?.name || 'Repository'}</strong><span>Architecture v{version?.sequence_number || 1}</span></div>
+      </aside>
     <div className="intelligence-page">
       <IntelligenceHeader
         project={project}
@@ -245,6 +257,7 @@ export default function RepositoryIntelligencePage({
         onPrevPage={queryHook.prevEvidencePage}
         onClose={queryHook.closeEvidence}
       />
+    </div>
     </div>
   );
 }

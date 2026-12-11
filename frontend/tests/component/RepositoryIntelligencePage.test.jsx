@@ -143,7 +143,7 @@ describe('RepositoryIntelligencePage Component Tests', () => {
     });
 
     expect(screen.getByText('Sample Project')).toBeInTheDocument();
-    expect(screen.getByText('Sample Repo')).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: 'Sample Repo' })).toBeInTheDocument();
     expect(screen.getByText('v1')).toBeInTheDocument();
 
     const diagramsTab = screen.getByRole('tab', { name: 'Diagrams' });

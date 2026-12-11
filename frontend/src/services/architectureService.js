@@ -36,7 +36,7 @@ export const architectureService = {
    * @param {string} [params.status] - Optional entity status filter
    * @returns {Promise<{ items: object[], total: number, limit: number, offset: number }>}
    */
-  async listEntities(versionId, { projectId, limit = 50, offset = 0, kind, status, signal, ...options } = {}) {
+  async listEntities(versionId, { projectId, limit = 50, offset = 0, kind, status, search, signal, ...options } = {}) {
     if (!versionId) throw new Error('versionId is required');
     if (!projectId) throw new Error('projectId is required');
 
@@ -46,6 +46,7 @@ export const architectureService = {
     params.set('offset', String(offset));
     if (kind) params.set('kind', kind);
     if (status) params.set('status', status);
+    if (search && search.trim()) params.set('search', search.trim());
 
     return apiClient.get(`/architecture-versions/${versionId}/entities?${params.toString()}`, { signal, ...options });
   },

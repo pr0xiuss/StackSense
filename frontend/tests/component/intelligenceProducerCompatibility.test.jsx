@@ -22,6 +22,20 @@ describe('M6 diagram integration with M4 prepared fixtures', () => {
       await expect(diagramService.getLocalPreview('00000000-0000-4000-8000-000000000000', prepared.spec.template, { projectId: project_id })).rejects.toThrow(/scope mismatch/);
     } finally { get.mockRestore(); }
   });
+  it('validates exact-version spec-only and scoped responses', async () => {
+    const prepared = diagramFixture();
+    const payload = { mode: 'local_unpublished', spec: prepared.spec };
+    const get = vi.spyOn(apiClient, 'get').mockResolvedValue(payload);
+    const post = vi.spyOn(apiClient, 'post').mockResolvedValue(payload);
+    try {
+      const { project_id, architecture_version_id } = prepared.spec.scope;
+      const view = { root_ids: [prepared.spec.nodes[0].entity.id], depth: 1 };
+      expect((await diagramService.getLocalSpec(architecture_version_id, prepared.spec.template, { projectId: project_id })).spec.semantic_digest).toBe(prepared.spec.semantic_digest);
+      await diagramService.getLocalSpec(architecture_version_id, prepared.spec.template, { projectId: project_id, view });
+      expect(post).toHaveBeenCalledWith(expect.stringContaining('/local-spec?'), view, expect.any(Object));
+      await expect(diagramService.getLocalSpec('00000000-0000-4000-8000-000000000000', prepared.spec.template, { projectId: project_id, view })).rejects.toThrow(/scope mismatch/);
+    } finally { get.mockRestore(); post.mockRestore(); }
+  });
   it('accepts a valid unscheduled summary with no delivery scope', () => {
     expect(validateDiagramSummary({
       canonical_scope: {}, delivery_scope: null, availability: 'NOT_SCHEDULED',
