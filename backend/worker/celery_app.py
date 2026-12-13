@@ -1,6 +1,6 @@
 """Celery application configuration for StackSense background workers."""
 
-from celery import Celery
+from celery import Celery, signals
 
 from backend.platform.config import get_settings
 
@@ -96,3 +96,11 @@ celery_app.conf.update(
     },
     beat_schedule=beat_schedule,
 )
+
+
+@signals.worker_process_init.connect(weak=False)
+def _dispose_inherited_db_pool(**_kwargs: object) -> None:
+    """Discard parent-process DB connections after Celery prefork."""
+    from backend.platform.dependency_injection import get_database_engine
+
+    get_database_engine().dispose(close=False)

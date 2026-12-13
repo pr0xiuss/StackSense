@@ -3,6 +3,7 @@
 /* Fixed, non-selectable React Flow wrappers default to pointer-events:none.
    Our custom semantic controls remain interactive without enabling dragging. */
 .ss-diagram-node,.ss-diagram-group-toggle{pointer-events:auto}
+.ss-diagram-group-members{position:absolute;left:8px;bottom:8px;z-index:2;padding:4px 7px!important;font-size:11px!important}
 .ss-diagram-map-layout[hidden]{display:none}
 @media(max-width:900px){.ss-diagram-map-layout{grid-template-columns:1fr}.ss-diagram-inspector{max-height:360px}.ss-diagram-canvas{height:520px}.ss-diagram{padding:14px}}
 @media(prefers-reduced-motion:reduce){.ss-diagram *{scroll-behavior:auto;transition:none!important}}

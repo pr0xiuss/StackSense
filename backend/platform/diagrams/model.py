@@ -49,6 +49,7 @@ DOMAINS = frozenset(
         "layout",
         "view",
         "profile",
+        "presentation",
         "port",
         "label",
         "glyph",
@@ -196,6 +197,11 @@ def normalize_sets(value: Any, *, owner: str = "", shallow: bool = False) -> Any
 
         def key(item: Any) -> bytes:
             if isinstance(item, Mapping):
+                # PresentationEdge.statuses is an ordered summary, not a set.
+                # Its wire order is the status enum order required by C2, while
+                # the view request's plain string `statuses` remains a set.
+                if owner == "statuses" and "status" in item and "count" in item:
+                    return str(item["status"]).encode("utf-8")
                 for field in ("id", "edge_id", "group_id", "key"):
                     if field in item:
                         return str(item[field]).encode("utf-8")
@@ -223,6 +229,7 @@ def visual_id(kind: str, payload: object) -> str:
         "port": "dp:",
         "label": "dl:",
         "glyph": "gl:",
+        "presentation": "dpe:",
     }.get(kind)
     if prefix is None:
         raise ValueError("unsupported diagram identity kind")

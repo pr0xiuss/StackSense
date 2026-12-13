@@ -96,8 +96,8 @@ def canonical_read_source(
             "options": (
                 "-c default_transaction_read_only=on "
                 "-c statement_timeout="
-                f"{min(remaining, budget.limits.statement_seconds)*1000} "
-                f"-c lock_timeout={min(remaining, budget.limits.lock_seconds)*1000}"
+                f"{min(remaining, budget.limits.statement_seconds) * 1000} "
+                f"-c lock_timeout={min(remaining, budget.limits.lock_seconds) * 1000}"
             ),
         },
     )
@@ -217,6 +217,7 @@ class SourceEntity(ClosedRecord):
     record: EntityRef
     kind: Kind
     name: Text
+    qualified_name: Text | None = None
     namespace: Annotated[tuple[T1024, ...], Field(max_length=64)]
     status: Status
     evidence_ids: tuple[LogicalId, ...]
@@ -440,6 +441,11 @@ def _project(item: object) -> SourceRecord:
             ),
             kind=Kind(item.kind),
             name=item.name,
+            qualified_name=(
+                item.metadata.get("qualified_name")
+                if isinstance(item.metadata.get("qualified_name"), str)
+                else None
+            ),
             namespace=item.namespace,
             status=Status(item.status),
             evidence_ids=item.evidence_ids,

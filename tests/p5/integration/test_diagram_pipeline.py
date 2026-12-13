@@ -146,10 +146,10 @@ def diagram_pipeline(diagram_db, tmp_path, monkeypatch):
         template = binding.slot.template
         profile = create_layout_profile(
             {
-                DiagramTemplate.OVERVIEW: "architecture_compound_v1",
-                DiagramTemplate.COMPONENT: "architecture_compound_v1",
-                DiagramTemplate.DEPENDENCY: "dependency_layered_v1",
-                DiagramTemplate.DATA_FLOW: "static_flow_v1",
+                DiagramTemplate.OVERVIEW: "system_overview_v2",
+                DiagramTemplate.COMPONENT: "component_architecture_v2",
+                DiagramTemplate.DEPENDENCY: "dependency_map_v2",
+                DiagramTemplate.DATA_FLOW: "data_flow_v2",
             }[template],
             lock,
             font_digest,

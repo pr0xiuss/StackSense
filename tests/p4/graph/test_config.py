@@ -49,12 +49,16 @@ def test_default_graph_secret_is_rejected_in_production() -> None:
 
 def test_changed_graph_secret_is_accepted_in_production() -> None:
     settings = Settings(
+        _env_file=None,
         app_env="production",
         internal_api_secret_key=SecretStr("production-internal-api-secret"),
         platform_api_secret_key=SecretStr("production-platform-api-secret"),
         neo4j_password=SecretStr("production-neo4j-secret"),
         graph_query_cursor_secret_key=SecretStr(
             "production-graph-cursor-secret-at-least-32-chars"
+        ),
+        retrieval_cursor_secret=SecretStr(
+            "production-retrieval-cursor-secret-at-least-32-chars"
         ),
     )
 

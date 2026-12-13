@@ -75,7 +75,9 @@ def test_overview_rolls_up_detail_without_losing_relationship_members():
     assert second_endpoint.record.id not in {
         node.entity.id for node in built.spec.nodes
     }
-    assert service.record.id in {node.entity.id for node in built.spec.nodes}
+    assert service.record.id in {
+        ref.id for membership in built.catalog.groups for ref in membership.members
+    }
     assert len(built.spec.edges) == 2
     assert {m.relationship.id for edge in built.spec.edges for m in edge.members} == {
         relation(
@@ -100,7 +102,7 @@ def test_overview_rolls_up_detail_without_losing_relationship_members():
             Control(),
         )
         assert {route.edge_id for route in layout.routes} == {
-            edge.id for edge in built.spec.edges
+            edge.id for edge in built.presentation.edges
         }
         assert all(route.sections for route in layout.routes)
     finally:
@@ -128,9 +130,10 @@ def test_overview_explicit_selection_keeps_deep_services_and_workers():
         limits, (app.record.id, service.record.id, worker.record.id)
     )
     built = BUILDERS[DiagramTemplate.OVERVIEW].build(source, limits, request)
-    assert {app.record.id, service.record.id, worker.record.id} <= {
-        node.entity.id for node in built.spec.nodes
+    represented = {node.entity.id for node in built.spec.nodes} | {
+        ref.id for membership in built.catalog.groups for ref in membership.members
     }
+    assert {app.record.id, service.record.id, worker.record.id} <= represented
     assert relation(5, service, worker).record.id in {
         member.relationship.id for edge in built.spec.edges for member in edge.members
     }

@@ -68,12 +68,12 @@ def delivery_runtime_heartbeat(task: Any) -> dict[str, bool]:
 
 @signals.heartbeat_sent.connect(weak=False)
 def record_process_heartbeat(sender: Any = None, **kwargs: Any) -> None:
-    """Existing Celery worker heartbeat, not a task proving just one consumer."""
+    """Existing Celery worker heartbeat, scoped to approved fleet workers."""
     try:
         runtime = _runtime()
         if runtime is not None:
             hostname = getattr(getattr(sender, "eventer", None), "hostname", None)
-            if hostname:
+            if hostname and str(hostname) in runtime.fleet.workers:
                 runtime.heartbeat(str(hostname))
     except Exception:
         logger.warning("delivery_worker_capability_unavailable")

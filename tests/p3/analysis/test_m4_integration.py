@@ -30,6 +30,7 @@ from backend.platform.analysis.domain.input import (
     ArtifactCatalog,
 )
 from backend.platform.analysis.inspection.detection import (
+    _parse_compose_app_config,
     parse_safe_compose_services,
     parse_safe_kubernetes_workload,
     parse_safe_kubernetes_yaml,
@@ -47,6 +48,51 @@ from tests.p3.analysis.test_m2_integration import (
     _MemoryReader,
 )
 from tests.p3.analysis.test_m4_builder import _document, _evidence
+
+
+def test_compose_build_context_is_separate_and_rejects_ambiguous_values():
+    links, contexts = _parse_compose_app_config(
+        "services:\n  api:\n    build: ./service\n" "  db:\n    image: postgres:16\n"
+    )
+    assert links == ()
+    assert contexts == (("api", "./service"),)
+    _, contexts = _parse_compose_app_config(
+        "services:\n  api:\n    build: ./one\n    build: ./two\n"
+    )
+    assert contexts == ()
+    _, contexts = _parse_compose_app_config(
+        "services:\n  api:\n    build: https://user:secret@example.test/repo\n"
+    )
+    assert contexts == ()
+
+
+def test_migration_only_configuration_does_not_invent_application_database():
+    files = [
+        (
+            "service/requirements.txt",
+            b"fastapi==0.115.0\nsqlalchemy==2.0.0\n",
+            ArtifactCategory.CONFIGURATION,
+            SupportLevel.PARTIAL,
+        ),
+        (
+            "service/app.py",
+            b"from fastapi import FastAPI\napp = FastAPI()\n",
+            ArtifactCategory.SOURCE_CODE,
+            SupportLevel.FULL,
+        ),
+        (
+            "service/migrations/env.py",
+            b"from sqlalchemy import create_engine\n"
+            b"engine = create_engine('postgresql://user:migration_only_secret@db/app')\n",
+            ArtifactCategory.SOURCE_CODE,
+            SupportLevel.FULL,
+        ),
+    ]
+    inspected, ir, architecture = _run_pipeline(files)
+    assert "migration_only_secret" not in str((inspected, ir, architecture))
+    assert not any(
+        e.kind is ArchitectureEntityKind.DATABASE for e in architecture.entities
+    )
 
 
 def test_compose_discovery_is_literal_bounded_and_does_not_capture_secrets():
@@ -296,6 +342,20 @@ def _multi_application_input() -> AnalysisInput:
             b"from sqlalchemy import create_engine\n"
             b"a = create_engine('postgresql+psycopg://other:second_secret@host:5432/db')\n"
             b"b = create_engine('postgresql://other:second_secret@host/otherdb')\n",
+            ArtifactCategory.SOURCE_CODE,
+            SupportLevel.FULL,
+        ),
+        (
+            "backend/api/migrations/env.py",
+            b"from sqlalchemy import create_engine\n"
+            b"engine = create_engine('postgresql://migration:migration_secret@host/db')\n",
+            ArtifactCategory.SOURCE_CODE,
+            SupportLevel.FULL,
+        ),
+        (
+            "backend/api/migrations/other.py",
+            b"from sqlalchemy import create_engine\n"
+            b"engine = create_engine('postgresql://user:other_secret@elsewhere/other')\n",
             ArtifactCategory.SOURCE_CODE,
             SupportLevel.FULL,
         ),
@@ -561,6 +621,8 @@ def test_multi_application_pipeline_preserves_architecture_structure() -> None:
     assert "second_secret" not in str(inspected.result)
     assert "second_secret" not in str(ir_document)
     assert "third_secret" not in str(ir_document)
+    assert "migration_secret" not in str((inspected.result, ir_document))
+    assert "other_secret" not in str((inspected.result, ir_document))
 
     architecture = (
         ArchitectureBuilder(ArchitectureValidator(ArchitectureCapacityConfig()))
@@ -818,6 +880,7 @@ def test_multi_application_pipeline_preserves_architecture_structure() -> None:
     assert {
         "backend/api/database.py",
         "backend/api/other_database.py",
+        "backend/api/migrations/env.py",
         "backend/django/other_database.py",
     } in by_evidence_paths
     shared_endpoint = next(
@@ -835,6 +898,13 @@ def test_multi_application_pipeline_preserves_architecture_structure() -> None:
     assert len(shared_endpoint_edges) == 2
     assert "second_secret" not in str(architecture)
     assert "third_secret" not in str(architecture)
+    assert "migration_secret" not in str(architecture)
+    assert "other_secret" not in str(architecture)
+    assert not any(
+        evidence_by_id[key].path == "backend/api/migrations/other.py"
+        for item in endpoint_databases
+        for key in item.evidence_ids
+    )
     configured_postgres = next(
         item
         for item in architecture.entities
@@ -1349,10 +1419,19 @@ def test_project_snapshot_isolation_and_determinism() -> None:
     p2, r2, s2 = uuid4(), uuid4(), uuid4()
     _, _, arch1a = _run_pipeline(files, project_id=p1, repository_id=r1, snapshot_id=s1)
     _, _, arch1b = _run_pipeline(files, project_id=p1, repository_id=r1, snapshot_id=s1)
+    _, _, arch1_reordered = _run_pipeline(
+        list(reversed(files)), project_id=p1, repository_id=r1, snapshot_id=s1
+    )
     _, _, arch2 = _run_pipeline(files, project_id=p2, repository_id=r2, snapshot_id=s2)
 
     assert [e.logical_id for e in arch1a.entities] == [
         e.logical_id for e in arch1b.entities
+    ]
+    assert [e.logical_id for e in arch1a.entities] == [
+        e.logical_id for e in arch1_reordered.entities
+    ]
+    assert [r.logical_id for r in arch1a.relationships] == [
+        r.logical_id for r in arch1_reordered.relationships
     ]
     assert {e.logical_id for e in arch1a.entities}.isdisjoint(
         {e.logical_id for e in arch2.entities}
@@ -1547,7 +1626,8 @@ def test_system_overview_aggregates_module_infra_and_preserves_evidence() -> Non
     assert {m.source.logical_id for m in es_edges[0].members} >= {
         e.logical_id for e in arch.entities if e.name in {"elastic.js", "search2.js"}
     }
-    # Component Architecture retains individual module-level edges
+    # Component Architecture retains the module relationships inside one
+    # boundary-projected presentation bundle.
     comp_nodes = {n.id: n for n in comp.nodes}
     comp_es_edges = [
         e
@@ -1555,7 +1635,12 @@ def test_system_overview_aggregates_module_infra_and_preserves_evidence() -> Non
         if comp_nodes.get(e.target_visual_id)
         and comp_nodes[e.target_visual_id].name == "Elasticsearch"
     ]
-    assert len(comp_es_edges) >= 2
+    assert len(comp_es_edges) == 1
+    assert comp_es_edges[0].bundle
+    assert len(comp_es_edges[0].members) >= 2
+    assert {m.source.logical_id for m in comp_es_edges[0].members} >= {
+        e.logical_id for e in arch.entities if e.name in {"elastic.js", "search2.js"}
+    }
 
 
 def test_settings_env_to_compose_resolution_and_cross_app_pipeline() -> None:
@@ -1573,6 +1658,11 @@ def test_settings_env_to_compose_resolution_and_cross_app_pipeline() -> None:
             b"    image: neo4j:5.26\n"
             b"  api:\n"
             b"    image: python:3.14\n"
+            b"    build: ./backend/api\n"
+            b"    depends_on:\n"
+            b"      - postgres\n"
+            b"      - rabbitmq\n"
+            b"      - neo4j\n"
             b"    environment:\n"
             b"      DATABASE_URL: postgresql://u:env_pg_secret@postgres:5432/appdb\n"
             b"      CELERY_BROKER_URL: amqp://g:env_mq_secret@rabbitmq:5672//\n"
@@ -1671,6 +1761,10 @@ def test_settings_env_to_compose_resolution_and_cross_app_pipeline() -> None:
         and e.metadata.get("deployment_service") == "postgres"
     )
     assert pg.metadata.get("identity_basis") == "configuration_to_deployment_match"
+    evidence_by_id = {item.logical_id: item for item in arch.evidence}
+    assert {
+        evidence_by_id[key].metadata.get("manifest_type") for key in pg.evidence_ids
+    } >= {"compose_env_endpoint", "compose_depends_on"}
     neo = next(
         e
         for e in arch.entities
@@ -1758,7 +1852,91 @@ def test_js_elasticsearch_client_fallback_consolidates_with_compose() -> None:
     assert es_entities[0].metadata.get("deployment_service") == "elasticsearch"
 
 
-def test_prisma_postgresql_and_compose_depends_on_consolidate() -> None:
+def test_compose_env_of_unrelated_service_does_not_bind_application() -> None:
+    files = [
+        (
+            "compose.yml",
+            b"services:\n  db:\n    image: postgres:16\n"
+            b"  unrelated:\n    build: ./other\n    depends_on:\n      - db\n"
+            b"    environment:\n      DATABASE_URL: postgresql://u:secret@db/app\n",
+            ArtifactCategory.CONFIGURATION,
+            SupportLevel.PARTIAL,
+        ),
+        (
+            "backend/api/requirements.txt",
+            b"fastapi==0.115.0\nsqlalchemy==2.0.0\n",
+            ArtifactCategory.CONFIGURATION,
+            SupportLevel.PARTIAL,
+        ),
+        (
+            "backend/api/config.py",
+            b"from pydantic_settings import BaseSettings\n"
+            b"class Settings(BaseSettings):\n    database_url: str\n"
+            b"def get_settings(): return Settings()\n",
+            ArtifactCategory.SOURCE_CODE,
+            SupportLevel.FULL,
+        ),
+        (
+            "backend/api/app.py",
+            b"from fastapi import FastAPI\nfrom sqlalchemy import create_engine\n"
+            b"from backend.api.config import Settings\napp = FastAPI()\n"
+            b"def init_db(settings: Settings):\n"
+            b"    return create_engine(settings.database_url)\n",
+            ArtifactCategory.SOURCE_CODE,
+            SupportLevel.FULL,
+        ),
+    ]
+    inspected, ir, arch = _run_pipeline(files)
+    assert "secret@" not in str((inspected, ir, arch))
+    deployed = next(
+        e for e in arch.entities if e.metadata.get("deployment_service") == "db"
+    )
+    assert (
+        deployed.metadata.get("identity_basis") != "configuration_to_deployment_match"
+    )
+    by_id = {entity.logical_id: entity for entity in arch.entities}
+    assert not any(
+        by_id[edge.source_logical_id].name == "fastapi application"
+        and edge.target_logical_id == deployed.logical_id
+        for edge in arch.relationships
+    )
+    shared_context_files = [
+        (
+            path,
+            (
+                content.replace(b"build: ./other", b"build: ./backend")
+                if path == "compose.yml"
+                else content
+            ),
+            category,
+            support,
+        )
+        for path, content, category, support in files
+    ] + [
+        (
+            "backend/other/manage.py",
+            b"import django\ndjango.setup()\n",
+            ArtifactCategory.SOURCE_CODE,
+            SupportLevel.FULL,
+        ),
+        (
+            "backend/other/requirements.txt",
+            b"django==5.0\n",
+            ArtifactCategory.CONFIGURATION,
+            SupportLevel.PARTIAL,
+        ),
+    ]
+    _, _, ambiguous = _run_pipeline(shared_context_files)
+    ambiguous_db = next(
+        e for e in ambiguous.entities if e.metadata.get("deployment_service") == "db"
+    )
+    assert (
+        ambiguous_db.metadata.get("identity_basis")
+        != "configuration_to_deployment_match"
+    )
+
+
+def test_prisma_depends_on_alone_does_not_identify_database_instance() -> None:
     files = [
         (
             "backend/express_server/package.json",
@@ -1815,13 +1993,129 @@ def test_prisma_postgresql_and_compose_depends_on_consolidate() -> None:
         )
         == "postgresql"
     ]
-    assert len(pg_entities) == 1
-    assert pg_entities[0].metadata.get("deployment_service") == "postgres"
+    deployed = next(
+        e for e in pg_entities if e.metadata.get("deployment_service") == "postgres"
+    )
+    configured = [
+        e for e in pg_entities if e.metadata.get("deployment_service") is None
+    ]
+    assert configured
     by_id = {e.logical_id: e for e in arch.entities}
-    assert any(
+    assert not any(
         by_id[r.source_logical_id].name == "express application"
-        and r.target_logical_id == pg_entities[0].logical_id
+        and r.target_logical_id == deployed.logical_id
         for r in arch.relationships
+    )
+    bound_files = [
+        (
+            path,
+            (
+                content.replace(
+                    b"  postgres:\n    image: postgres:16\n",
+                    b"    environment:\n"
+                    b"      DATABASE_URL: postgresql://user:prisma_secret@postgres/app\n"
+                    b"  postgres:\n    image: postgres:16\n",
+                )
+                if path == "docker/docker-compose.yml"
+                else content
+            ),
+            category,
+            support,
+        )
+        for path, content, category, support in files
+    ]
+    inspected, ir, bound = _run_pipeline(bound_files)
+    assert "prisma_secret" not in str((inspected, ir, bound))
+    database = next(
+        e for e in bound.entities if e.metadata.get("deployment_service") == "postgres"
+    )
+    assert (
+        database.metadata.get("identity_basis") == "configuration_to_deployment_match"
+    )
+    evidence = {item.logical_id: item for item in bound.evidence}
+    assert {
+        evidence[key].metadata.get("manifest_type") for key in database.evidence_ids
+    } >= {"prisma_datasource", "compose_env_endpoint", "compose_depends_on"}
+    no_dep_files = [
+        (
+            path,
+            (
+                content.replace(b"    depends_on:\n      - postgres\n", b"")
+                if path == "docker/docker-compose.yml"
+                else content
+            ),
+            category,
+            support,
+        )
+        for path, content, category, support in bound_files
+    ]
+    _, _, without_dep = _run_pipeline(no_dep_files)
+    database = next(
+        e
+        for e in without_dep.entities
+        if e.metadata.get("deployment_service") == "postgres"
+    )
+    assert (
+        database.metadata.get("identity_basis") == "configuration_to_deployment_match"
+    )
+    evidence = {item.logical_id: item for item in without_dep.evidence}
+    assert {
+        evidence[key].metadata.get("manifest_type") for key in database.evidence_ids
+    } >= {"prisma_datasource", "compose_env_endpoint", "compose_build_context"}
+    cross_file = [
+        (
+            path,
+            (
+                content.replace(b"  postgres:\n    image: postgres:16\n", b"")
+                if path == "docker/docker-compose.yml"
+                else content
+            ),
+            category,
+            support,
+        )
+        for path, content, category, support in no_dep_files
+    ] + [
+        (
+            "other/compose.yml",
+            b"services:\n  postgres:\n    image: postgres:16\n",
+            ArtifactCategory.CONFIGURATION,
+            SupportLevel.PARTIAL,
+        )
+    ]
+    _, _, separate = _run_pipeline(cross_file)
+    foreign = next(
+        e
+        for e in separate.entities
+        if e.metadata.get("deployment_service") == "postgres"
+    )
+    assert foreign.metadata.get("identity_basis") != "configuration_to_deployment_match"
+    evidence = {item.logical_id: item for item in separate.evidence}
+    assert not any(
+        evidence[key].metadata.get("manifest_type") == "compose_env_endpoint"
+        for key in foreign.evidence_ids
+    )
+    other_port = [
+        (
+            path,
+            content.replace(b"@postgres/app", b"@postgres:5555/app"),
+            category,
+            support,
+        )
+        for path, content, category, support in no_dep_files
+    ]
+    _, _, separate_port = _run_pipeline(other_port)
+    declared = next(
+        e
+        for e in separate_port.entities
+        if e.metadata.get("deployment_service") == "postgres"
+    )
+    assert (
+        declared.metadata.get("identity_basis") != "configuration_to_deployment_match"
+    )
+    evidence = {item.logical_id: item for item in separate_port.evidence}
+    assert not any(
+        evidence[key].metadata.get("manifest_type") == "compose_env_endpoint"
+        for key in declared.evidence_ids
     )
 
 
@@ -2738,10 +3032,14 @@ def test_generic_js_persistence_to_data_repository_and_data_flow() -> None:
         (by_id[r.source_logical_id].name, by_id[r.target_logical_id].name)
         for r in persists
     }
-    assert ("Store Repository", "PostgreSQL (pg, declared)") in pairs
+    assert ("Store Repository", "PostgreSQL (prisma.postgresql, configured)") in pairs
     assert ("Indexer Repository", "Elasticsearch (es, declared)") in pairs
     assert ("Store Repository", "Elasticsearch (es, declared)") not in pairs
-    assert ("Indexer Repository", "PostgreSQL (pg, declared)") not in pairs
+    assert (
+        "Indexer Repository",
+        "PostgreSQL (prisma.postgresql, configured)",
+    ) not in pairs
+    assert ("Store Repository", "PostgreSQL (pg, declared)") not in pairs
 
     # Verify DataFlowBuilder accepts PERSISTS_TO without converting DEPENDS_ON
     ent_resps = tuple(
@@ -2835,7 +3133,7 @@ def test_generic_js_persistence_to_data_repository_and_data_flow() -> None:
     )
     assert built.spec.template is DiagramTemplate.DATA_FLOW
     assert len(built.spec.edges) == 2
-    assert {e.label for e in built.spec.edges} == {"persistence association"}
+    assert {e.label for e in built.spec.edges} == {"writes data", "indexes results"}
 
 
 def test_read_only_database_usage_does_not_emit_persists_to() -> None:

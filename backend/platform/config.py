@@ -1,10 +1,10 @@
 """StackSense application configuration."""
 
 from functools import lru_cache
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlsplit
 
-from pydantic import Field, SecretStr, field_validator, model_validator
+from pydantic import AliasChoices, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -31,6 +31,13 @@ class Settings(BaseSettings):
     diagram_enabled: bool = False
     diagram_operational_approval: bool = False
     diagram_deployment_json: SecretStr | None = None
+    diagram_artifact_root: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices(
+            "STACKSENSE_DIAGRAM_ARTIFACT_ROOT", "DIAGRAM_ARTIFACT_ROOT"
+        ),
+    )
+    diagram_runtime_mode: Literal["hardened", "portable"] = "hardened"
     stacksense_local_diagrams: bool = False
 
     # M5 is opt-in; configuration is not evidence of deployment conformance.

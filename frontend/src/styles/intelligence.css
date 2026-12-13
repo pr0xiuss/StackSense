@@ -449,6 +449,40 @@
   background: #f59e0b;
 }
 
+.template-state-badge {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
+.template-state-badge.state-ready {
+  background: #10b98122;
+  color: #34d399;
+}
+
+.template-state-badge.state-waiting,
+.template-state-badge.state-queued,
+.template-state-badge.state-running,
+.template-state-badge.state-retrying {
+  background: #f59e0b22;
+  color: #fbbf24;
+}
+
+.template-state-badge.state-failed {
+  background: #ef444422;
+  color: #f87171;
+}
+
+.diagram-error-actions {
+  display: flex;
+  gap: 8px;
+  justify-content: center;
+  margin-top: 12px;
+}
+
 .diagram-control-toolbar {
   display: flex;
   justify-content: space-between;

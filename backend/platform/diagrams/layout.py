@@ -222,6 +222,45 @@ def verify_installation() -> RuntimeLock:
     return lock
 
 
+def layout_profile_options(profile_id: str) -> dict[str, str | int | None]:
+    """Return the deterministic geometry knobs mirrored by the ELK helper."""
+    template_options = {
+        "system_overview_v2": ("layered", "DOWN", 56000, 72000, "NETWORK_SIMPLEX"),
+        "component_architecture_v2": (
+            "layered",
+            "DOWN",
+            64000,
+            86000,
+            "BRANDES_KOEPF",
+        ),
+        # The compact browser's stress profile intentionally leaves direction
+        # unconstrained; adding DOWN changes the published composition.
+        "dependency_map_v2": ("stress", None, 90000, 300000, ""),
+        "data_flow_v2": ("layered", "RIGHT", 70000, 135000, "NETWORK_SIMPLEX"),
+    }
+    algorithm, direction, node_spacing, layer_spacing, placement = template_options.get(
+        profile_id,
+        ("layered", "DOWN", 40000, 60000, "NETWORK_SIMPLEX"),
+    )
+    return {
+        "algorithm": algorithm,
+        "direction": direction,
+        "seed": 42,
+        "placement": placement,
+        "routing": "POLYLINE" if profile_id == "simple_layered_v1" else "ORTHOGONAL",
+        "hierarchy": "INCLUDE_CHILDREN",
+        "node_spacing": node_spacing,
+        "layer_spacing": layer_spacing,
+        "group_padding": 24000,
+        "group_header": 24000,
+        "node_width": 190000,
+        "node_height": 76000,
+        "max_node_height": 112000,
+        "line_height": 18000,
+        "packing_gap": 48000,
+    }
+
+
 def create_layout_profile(
     profile_id: str, runtime_lock: RuntimeAssetLock, font_manifest_digest: str
 ) -> LayoutProfile:
@@ -234,23 +273,7 @@ def create_layout_profile(
         runtime_version="24.22.3",
         font_profile="dejavu_paths_2_37_v1",
     )
-    options = {
-        "algorithm": "layered",
-        "direction": "DOWN",
-        "seed": 42,
-        "routing": "POLYLINE" if profile_id == "simple_layered_v1" else "ORTHOGONAL",
-        "hierarchy": "INCLUDE_CHILDREN",
-        "node_spacing": 40000,
-        "layer_spacing": 60000,
-        "group_padding": 24000,
-        "group_header": 24000,
-        "node_width": 240000,
-        "node_height": 80000,
-        "max_node_height": 116000,
-        "line_height": 18000,
-        "shelf_width": 1600000,
-        "gutter": 80000,
-    }
+    options = layout_profile_options(profile_id)
     fingerprint = digest(
         "ss.diagram.profile",
         (

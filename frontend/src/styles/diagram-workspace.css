@@ -44,6 +44,13 @@
 .compact-overview-edge-count { padding: 0 5px; border-radius: 999px; background: #163754; color: #7dd3fc; font-size: 10px; font-weight: 600; }
 .compact-overview-edge-mixed { padding: 0 5px; border-radius: 999px; background: #3c3018; color: #facc15; font-size: 10px; font-weight: 600; }
 .compact-overview-node.category-unresolved-candidate-group { background: #262230; border-style: dashed; border-color: #9ca3af; }
+.ss-diagram-group.ss-diagram-presentation-card { border-style: solid; border-width: 1px; border-radius: 10px; padding: 0; color: #e8f6ff; background: #102c43; box-shadow: 0 5px 20px #0005; }
+.ss-diagram-group.ss-diagram-presentation-card[data-category="service-group"], .ss-diagram-group.ss-diagram-presentation-card[data-category="worker-group"] { background: #073a43; border-color: #14bec4; }
+.ss-diagram-group.ss-diagram-presentation-card[data-category="controller-group"] { background: #29204d; border-color: #9474e6; }
+.ss-diagram-group.ss-diagram-presentation-card[data-category="endpoint-group"] { background: #102c43; border-color: #38bdf8; }
+.ss-diagram-group.ss-diagram-presentation-card[data-category="unresolved-candidate-group"] { background: #262230; border-style: dashed; border-color: #9ca3af; }
+.ss-diagram-group.ss-diagram-presentation-card .ss-diagram-group-members { position: absolute; right: 8px; bottom: 8px; padding: 2px 6px; border: 0; border-radius: 999px; background: #163754; color: #7dd3fc; font-size: 10px; line-height: 1.3; }
+.ss-diagram-group.ss-diagram-presentation-card > svg { overflow: hidden; }
 .arch-entity-browser { margin: 10px 0; }
 .arch-browser-toolbar { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: space-between; margin: 8px 0; }
 .arch-browser-filters { display: flex; flex-wrap: wrap; gap: 8px; flex: 1 1 320px; }
@@ -112,5 +119,17 @@ details.diagram-workspace-coverage button:disabled { opacity: .45; cursor: not-a
 .intelligence-diagram-panel .ss-diagram-node[data-category="application"] { background: #27204e; border-color: #8268cf; }
 .intelligence-diagram-panel .ss-diagram-node[data-category="persistence"], .intelligence-diagram-panel .ss-diagram-node[data-category="external"] { background: #3d3015; border-color: #c69a3c; }
 .intelligence-diagram-panel .ss-diagram-node[data-category="processing"] { background: #083b42; border-color: #13a6a7; }
+.intelligence-diagram-panel .ss-diagram-group[data-category="application"] { border-color: #8268cf; background: #29204b77; }
+.intelligence-diagram-panel .ss-diagram-group[data-category="processing"] { border-color: #16a5a5; background: #073d4277; }
+.intelligence-diagram-panel .ss-diagram-group[data-category="persistence"] { border-color: #c69a3c; background: #45371877; }
+.intelligence-diagram-panel .ss-diagram-group[data-kind="presentation_layer"] { border-style: solid; }
+.intelligence-diagram-panel .ss-diagram-group.ss-diagram-presentation-card { border-width: 1px; border-radius: 10px; padding: 0; color: #e8f6ff; box-shadow: 0 5px 20px #0005; }
+.intelligence-diagram-panel .ss-diagram-group.ss-diagram-presentation-card[data-category="service-group"], .intelligence-diagram-panel .ss-diagram-group.ss-diagram-presentation-card[data-category="worker-group"] { background: #073a43; border-color: #14bec4; }
+.intelligence-diagram-panel .ss-diagram-group.ss-diagram-presentation-card[data-category="controller-group"] { background: #29204d; border-color: #9474e6; }
+.intelligence-diagram-panel .ss-diagram-group.ss-diagram-presentation-card[data-category="endpoint-group"] { background: #102c43; border-color: #38bdf8; }
+.intelligence-diagram-panel .ss-diagram-group.ss-diagram-presentation-card[data-category="unresolved-candidate-group"] { background: #262230; border-style: dashed; border-color: #9ca3af; }
+.intelligence-diagram-panel .ss-diagram-group.ss-diagram-presentation-card .ss-diagram-group-members { position: absolute; right: 8px; bottom: 8px; padding: 2px 6px; border: 0; border-radius: 999px; background: #163754; color: #7dd3fc; font-size: 10px; line-height: 1.3; }
+.ss-diagram-node .ss-diagram-icon, .ss-diagram-group.ss-diagram-presentation-card .ss-diagram-icon { position: absolute; left: 12px; top: 50%; width: 22px; height: 22px; transform: translateY(-50%); overflow: visible; color: #bcecff; pointer-events: none; }
+.ss-diagram-node .ss-diagram-icon path, .ss-diagram-group.ss-diagram-presentation-card .ss-diagram-icon path { fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
 .intelligence-diagram-panel .ss-diagram-group { border: 2px solid #2d83b5; background: #0c2d4380; }
 @media (max-width: 900px) { .diagram-workspace-grid { grid-template-columns: 1fr; } .diagram-workspace-inspector { max-height: 400px; } }

@@ -3,10 +3,10 @@ import ELK from 'elkjs/lib/elk.bundled.js';
 
 const MAX_INPUT = 16 * 1024 * 1024;
 const MAX_OUTPUT = 32 * 1024 * 1024;
-const id = /^(diagram:\/\/|d[ngepl]:|gl:)[0-9a-f]{64}$/;
+const id = /^(diagram:\/\/|d[ngepl]:|dpe:|gl:)[0-9a-f]{64}$/;
 const hash = /^[0-9a-f]{64}$/;
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-const profiles = new Set(['architecture_compound_v1', 'dependency_layered_v1', 'static_flow_v1', 'simple_layered_v1']);
+const profiles = new Set(['architecture_compound_v1', 'dependency_layered_v1', 'static_flow_v1', 'system_overview_v2', 'component_architecture_v2', 'dependency_map_v2', 'data_flow_v2', 'simple_layered_v1']);
 const cmp = (a,b) => a < b ? -1 : a > b ? 1 : 0;
 function exact(o, keys) {
   if (!o || typeof o !== 'object' || Array.isArray(o) ||
@@ -67,7 +67,7 @@ async function readRequest() {
   const edgeIds = new Set();
   for (const e of r.edges) {
     exact(e, ['id','source','target']);
-    if (!id.test(e.id) || !e.id.startsWith('de:') || edgeIds.has(e.id) || !ids.has(e.source) || !ids.has(e.target)) throw Error('invalid_input');
+    if (!id.test(e.id) || !(e.id.startsWith('de:') || e.id.startsWith('dpe:')) || edgeIds.has(e.id) || !ids.has(e.source) || !ids.has(e.target)) throw Error('invalid_input');
     edgeIds.add(e.id);
   }
   const labelIds = new Set();
@@ -84,13 +84,65 @@ function write(response) {
   const prefix = Buffer.alloc(4); prefix.writeUInt32BE(body.length);
   process.stdout.write(prefix); process.stdout.write(body);
 }
+function separateStressNetwork(layout, padding = 18) {
+  const nodes = (layout.children || []).map(node => ({ ...node }));
+  let changed = false;
+  for (let pass = 0; pass < 180; pass += 1) {
+    let collisions = 0;
+    for (let i = 0; i < nodes.length; i += 1) for (let j = i + 1; j < nodes.length; j += 1) {
+      const a = nodes[i], b = nodes[j];
+      const dx = (b.x + b.width / 2) - (a.x + a.width / 2);
+      const dy = (b.y + b.height / 2) - (a.y + a.height / 2);
+      const px = (a.width + b.width) / 2 + padding - Math.abs(dx);
+      const py = (a.height + b.height) / 2 + padding - Math.abs(dy);
+      if (px <= 0 || py <= 0) continue;
+      collisions += 1; changed = true;
+      if (px < py) { const step = (px + 0.1) / 2 * (dx < 0 ? -1 : 1); a.x -= step; b.x += step; }
+      else { const step = (py + 0.1) / 2 * (dy < 0 ? -1 : 1); a.y -= step; b.y += step; }
+    }
+    if (!collisions) break;
+  }
+  const ordered = [...nodes].sort((a,b) => a.x-b.x || a.y-b.y || cmp(a.id,b.id));
+  for (let i = 0; i < ordered.length; i += 1) {
+    const node = ordered[i];
+    for (let j = 0; j < i; j += 1) {
+      const earlier = ordered[j];
+      const verticalOverlap = node.y < earlier.y + earlier.height + padding && earlier.y < node.y + node.height + padding;
+      if (verticalOverlap && node.x < earlier.x + earlier.width + padding && earlier.x < node.x + node.width + padding) {
+        node.x = earlier.x + earlier.width + padding; changed = true; j = -1;
+      }
+    }
+  }
+  if (!changed) return layout;
+  const byId = new Map(nodes.map(node => [node.id, node]));
+  const boundary = (from, to) => {
+    const x = from.x + from.width / 2, y = from.y + from.height / 2;
+    const dx = to.x + to.width / 2 - x, dy = to.y + to.height / 2 - y;
+    const scale = 1 / Math.max(Math.abs(dx) / (from.width / 2), Math.abs(dy) / (from.height / 2), 0.00001);
+    return { x: x + dx * scale, y: y + dy * scale };
+  };
+  const edges = (layout.edges || []).map(edge => {
+    const source = byId.get(edge.sources?.[0]), target = byId.get(edge.targets?.[0]);
+    if (!source || !target || source === target) return edge;
+    return { ...edge, container: layout.id, sections: [{ id: `${edge.id}:spaced`, startPoint: boundary(source,target), endPoint: boundary(target,source) }] };
+  });
+  return { ...layout, children: nodes, edges };
+}
 async function layout(r) {
   const simple = r.profile.id === 'simple_layered_v1';
+  const template = {
+    system_overview_v2: {algorithm:'layered',direction:'DOWN',nodeSpacing:'56',layerSpacing:'72',placement:'NETWORK_SIMPLEX'},
+    component_architecture_v2: {algorithm:'layered',direction:'DOWN',nodeSpacing:'64',layerSpacing:'86',placement:'BRANDES_KOEPF'},
+    dependency_map_v2: {algorithm:'stress',direction:null,nodeSpacing:'90',layerSpacing:'300',placement:null},
+    data_flow_v2: {algorithm:'layered',direction:'RIGHT',nodeSpacing:'70',layerSpacing:'135',placement:'NETWORK_SIMPLEX'},
+  }[r.profile.id] || {algorithm:'layered',direction:['dependency_layered_v1','static_flow_v1'].includes(r.profile.id) ? 'RIGHT' : 'DOWN',nodeSpacing:'40',layerSpacing:'60',placement:'NETWORK_SIMPLEX'};
   const options = {
-    'elk.algorithm':'layered', 'elk.direction': ['dependency_layered_v1','static_flow_v1'].includes(r.profile.id) ? 'RIGHT' : 'DOWN', 'elk.randomSeed':'42',
+    'elk.algorithm':template.algorithm, ...(template.direction ? {'elk.direction':template.direction} : {}), 'elk.randomSeed':'42',
     'elk.edgeRouting': simple ? 'POLYLINE':'ORTHOGONAL',
-    'elk.hierarchyHandling':'INCLUDE_CHILDREN', 'elk.spacing.nodeNode':'40',
-    'elk.layered.spacing.nodeNodeBetweenLayers':'60',
+    'elk.hierarchyHandling':'INCLUDE_CHILDREN', 'elk.spacing.nodeNode':template.nodeSpacing,
+    'elk.layered.spacing.nodeNodeBetweenLayers':template.layerSpacing,
+    ...(template.placement ? {'elk.layered.nodePlacement.strategy':template.placement} : {}),
+    ...(template.algorithm === 'stress' ? {'elk.stress.desiredEdgeLength':template.layerSpacing} : {}),
     'elk.padding':'[top=48,left=24,bottom=24,right=24]',
     // Edges are declared at root even when ELK assigns a nested container.
     // Normalize their routes/labels to root coordinates before shelf packing.
@@ -132,7 +184,7 @@ async function layout(r) {
     }
     for (const child of n.children||[]) visit(child,x,y);
   }
-  let x=0,y=0,rowHeight=0;
+  const parts=[];
   for(const [key, members] of [...components.entries()].sort((a,b)=>cmp(a[0],b[0]))) {
     const graph = {id:'root',layoutOptions:options,children:roots.filter(n=>members.has(n.id)),
       edges:[...r.edges].filter(e=>members.has(e.source)).sort((a,b)=>cmp(a.id,b.id)).map(e=>({id:e.id,sources:[e.source],targets:[e.target],
@@ -141,13 +193,27 @@ async function layout(r) {
         // so the engine reserves space instead of stacking them at (0,0).
         labels:r.labels.filter(l=>l.owner_id===e.id).map(l=>({id:l.id,text:l.id,width:l.width/1000,height:l.height/1000,
           layoutOptions:{'org.eclipse.elk.edgeLabels.placement':'CENTER'}}))}))};
-    const output=await new ELK().layout(graph);
+    let output=await new ELK().layout(graph);
     if(!Number.isFinite(output.width)||!Number.isFinite(output.height)||output.width>1000000||output.height>1000000) throw Error('capacity');
-    if(x && x+output.width>1600) { x=0; y+=rowHeight+80; rowHeight=0; }
-    visit(output,x,y);
-    geometry.bounds.width=Math.max(geometry.bounds.width,x+output.width);
-    geometry.bounds.height=Math.max(geometry.bounds.height,y+output.height);
-    rowHeight=Math.max(rowHeight,output.height); x+=output.width+80;
+    if(template.algorithm==='stress') output=separateStressNetwork(output);
+    const minX=Math.min(0,...(output.children||[]).map(n=>n.x||0));
+    const minY=Math.min(0,...(output.children||[]).map(n=>n.y||0));
+    const maxX=Math.max(output.width,...(output.children||[]).map(n=>(n.x||0)+n.width));
+    const maxY=Math.max(output.height,...(output.children||[]).map(n=>(n.y||0)+n.height));
+    const width=maxX-minX,height=maxY-minY;
+    if(!Number.isFinite(width)||!Number.isFinite(height)||width>1000000||height>1000000) throw Error('capacity');
+    parts.push({key,output,offsetX:-minX,offsetY:-minY,width,height});
+  }
+  const gap=48;
+  const area=parts.reduce((sum,part)=>sum+(part.width+gap)*(part.height+gap),0);
+  const rowWidth=Math.max(Math.sqrt(area*1.5),...parts.map(part=>part.width));
+  let x=gap,y=gap,rowHeight=0;
+  for(const part of parts) {
+    if(x>gap && x+part.width>rowWidth+gap) { x=gap; y+=rowHeight+gap; rowHeight=0; }
+    visit(part.output,x+part.offsetX,y+part.offsetY);
+    geometry.bounds.width=Math.max(geometry.bounds.width,x+part.width);
+    geometry.bounds.height=Math.max(geometry.bounds.height,y+part.height);
+    x+=part.width+gap; rowHeight=Math.max(rowHeight,part.height);
   }
   if(simple && geometry.groups.length) {
     const boxes=new Map([...geometry.nodes,...geometry.groups].map(n=>[n.id,n.box]));

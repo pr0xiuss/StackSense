@@ -38,13 +38,21 @@ function orderKey(item) {
 function normalize(value, owner = '') {
   if (Array.isArray(value)) {
     const result = value.map(v => normalize(v));
-    if (sets.has(owner) || (owner === 'glyphs' && result[0]?.commands)) result.sort((a, b) => compare(orderKey(a), orderKey(b)));
+    if (owner === 'statuses' && result[0]?.status !== undefined && result[0]?.count !== undefined) {
+      result.sort((a, b) => compare(a.status, b.status));
+    } else if (sets.has(owner) || (owner === 'glyphs' && result[0]?.commands)) {
+      result.sort((a, b) => compare(orderKey(a), orderKey(b)));
+    }
     return result;
   }
   if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, normalize(v, k)]));
   return value;
 }
 export const diagramDigest = async (domain, value) => sha256(canonicalJSON([domain, '1.0.0', normalize(value)]));
+export async function presentationEdgeId(diagramId, edge) {
+  const bucket = edge.statuses.length === 1 && edge.statuses[0].status === 'conflicting' ? 'conflicting' : 'compatible';
+  return 'dpe:' + await diagramDigest('ss.diagram.presentation', [diagramId, 'presentation_edge_v1', edge.source_visual_id, edge.target_visual_id, edge.kind, bucket, edge.direction, edge.members]);
+}
 export function deepFreeze(value) {
   if (value && typeof value === 'object') { Object.values(value).forEach(deepFreeze); if (!Object.isFrozen(value)) Object.freeze(value); }
   return value;
@@ -129,14 +137,17 @@ export async function validateLayoutSpec(value, spec) {
   ingress(value, 'LayoutSpec', 32 * 1024 * 1024);
   const { layout_digest, ...payload } = value;
   if (await diagramDigest('ss.diagram.layout', payload) !== layout_digest || value.diagram_id !== spec.diagram_id || value.semantic_digest !== spec.semantic_digest) fail();
-  for (const [items, expected] of [[value.nodes, spec.nodes], [value.groups, spec.groups], [value.routes, spec.edges]]) {
+  const displayed = value.presentation?.edges ?? spec.edges;
+  if ((value.layout_schema_version === '1.1.0') !== !!value.presentation) fail();
+  if (value.presentation && (value.presentation.diagram_id !== spec.diagram_id || value.presentation.semantic_digest !== spec.semantic_digest || !['4.0.0', '6.0.0', '7.0.0', '8.0.0', '9.0.0', '10.0.0', '11.0.0', '12.0.0', '13.0.0', '14.0.0', '15.0.0'].includes(value.presentation.version))) fail();
+  for (const [items, expected] of [[value.nodes, spec.nodes], [value.groups, spec.groups], [value.routes, displayed]]) {
     const key = items === value.routes ? 'edge_id' : 'id'; unique(items, key);
     if (items.length !== expected.length || items.some(x => !expected.some(e => e.id === x[key]))) fail();
   }
   unique(value.labels); unique(value.ports); unique(value.glyphs);
   if (value.routes.reduce((n,r) => n+r.sections.length,0) > 50000 || value.glyphs.length > 1024 || value.labels.reduce((n,l) => n+l.glyphs.length,0) > 200000 || value.glyphs.reduce((n,g) => n+g.commands.length,0) > 600000) fail();
   for (const glyph of value.glyphs) for (const command of glyph.commands) if (command.operands.length !== { M:2,L:2,Q:4,C:6,Z:0 }[command.command]) fail();
-  const owners = new Set([...spec.nodes, ...spec.groups, ...spec.edges].map(x => x.id));
+  const owners = new Set([...spec.nodes, ...spec.groups, ...displayed].map(x => x.id));
   const glyphs = new Set(value.glyphs.map(g => g.id));
   const b = value.bounds;
   const inside = p => p.x >= b.x && p.y >= b.y && p.x <= b.x + b.width && p.y <= b.y + b.height;
@@ -145,8 +156,33 @@ export async function validateLayoutSpec(value, spec) {
   const boxes = new Map([...value.nodes,...value.groups].map(row => [row.id,row.box]));
   const within = (p,box) => box && p.x >= box.x && p.y >= box.y && p.x <= box.x+box.width && p.y <= box.y+box.height;
   for (const port of value.ports) if (!within(port.point,boxes.get(port.owner_id))) fail();
+  if (value.presentation) {
+    const canonical = new Map(spec.edges.flatMap(edge => edge.members.map(member => [member.relationship.id, { edge, member }])));
+    const seen = new Set();
+    for (const edge of displayed) {
+      if (edge.id !== await presentationEdgeId(spec.diagram_id, edge)) fail();
+      if (!boxes.has(edge.source_visual_id) || !boxes.has(edge.target_visual_id) || edge.source_visual_id === edge.target_visual_id) fail();
+      if (edge.direction === 'reversed_consumes' && (spec.template !== 'data_flow' || edge.kind !== 'consumes')) fail();
+      const counts = new Map();
+      for (const ref of edge.members) {
+        const item = canonical.get(ref.id);
+        if (!item || canonicalJSON(item.member.relationship) !== canonicalJSON(ref) || item.member.kind !== edge.kind || seen.has(ref.id)) fail();
+        seen.add(ref.id);
+        const source = edge.direction === 'reversed_consumes' ? item.edge.target_visual_id : item.edge.source_visual_id;
+        const target = edge.direction === 'reversed_consumes' ? item.edge.source_visual_id : item.edge.target_visual_id;
+        if (source !== edge.source_visual_id || target !== edge.target_visual_id) fail();
+        counts.set(item.member.status, (counts.get(item.member.status) || 0) + 1);
+      }
+      if (canonicalJSON([...counts].sort()) !== canonicalJSON(edge.statuses.map(item => [item.status, item.count]).sort())) fail();
+    }
+    for (const ref of value.presentation.hidden_relationships) {
+      if (!canonical.has(ref.id) || canonicalJSON(canonical.get(ref.id).member.relationship) !== canonicalJSON(ref) || seen.has(ref.id)) fail();
+      seen.add(ref.id);
+    }
+    if (seen.size !== canonical.size) fail();
+  }
   for (const route of value.routes) {
-    const edge = spec.edges.find(e => e.id === route.edge_id);
+    const edge = displayed.find(e => e.id === route.edge_id);
     if (!route.sections.length || !within(route.sections[0].start,boxes.get(edge.source_visual_id)) || !within(route.sections.at(-1).end,boxes.get(edge.target_visual_id))) fail();
     for (let i=0;i<route.sections.length;i++) {
       const section=route.sections[i];

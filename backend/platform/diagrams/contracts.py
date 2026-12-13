@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 from collections.abc import Mapping
 from types import MappingProxyType
-from typing import Annotated, Any, Literal, Protocol, Self, get_args
+from typing import Annotated, Any, Literal, Protocol, Self, cast, get_args
 from uuid import UUID
 
 from pydantic import (
@@ -55,7 +55,7 @@ C2_VERSION = "1.0.0"
 N = Annotated[StrictInt, Field(ge=0, le=2**53 - 1)]
 Positive = Annotated[StrictInt, Field(gt=0, le=2**53 - 1)]
 H = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
-Id = Annotated[str, Field(pattern=r"^(diagram://|d[ngepl]:|gl:)[0-9a-f]{64}$")]
+Id = Annotated[str, Field(pattern=r"^(diagram://|d[ngepl]:|dpe:|gl:)[0-9a-f]{64}$")]
 Coordinate = Annotated[StrictInt, Field(ge=-(10**9), le=10**9)]
 Dimension = Annotated[StrictInt, Field(ge=0, le=10**9)]
 Direction = Literal["outgoing", "incoming", "both"]
@@ -224,7 +224,7 @@ class EvidenceRef(Ref):
 
 class SemanticProfile(ClosedRecord):
     template_version: Literal["1.0.0"]
-    builder_version: Literal["1.0.0"]
+    builder_version: Literal["1.0.0", "1.1.0"]
     selection_version: Literal["1.0.0"]
     identity_version: Literal["1.0.0"]
     fingerprint: H
@@ -286,6 +286,9 @@ class DiagramNode(ClosedRecord):
     entity: EntityRef
     kind: Kind
     name: Text
+    display_name: Text | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     namespace: Annotated[tuple[T1024, ...], Field(max_length=64)]
     status: Status
     evidence: tuple[EvidenceRef, ...]
@@ -325,6 +328,70 @@ class DiagramEdge(ClosedRecord):
         if len({(m.kind, m.status) for m in self.members}) != 1:
             raise ValueError("competing relationship kinds/statuses cannot bundle")
         _unique(tuple(str(m.relationship.id) for m in self.members))
+        return self
+
+
+class PresentationStatusCount(ClosedRecord):
+    status: Status
+    count: Positive
+
+
+class PresentationEdge(ClosedRecord):
+    """Lossless visual bundle referring to, never replacing, canonical edges."""
+
+    id: Id
+    source_visual_id: Id
+    target_visual_id: Id
+    kind: Rel
+    direction: Literal["canonical", "reversed_consumes"]
+    members: Annotated[tuple[RelationshipRef, ...], Field(min_length=1)]
+    label: Short
+    statuses: Annotated[tuple[PresentationStatusCount, ...], Field(min_length=1)]
+    mixed_status: bool
+
+    @model_validator(mode="after")
+    def member_summary(self) -> Self:
+        if len({member.id for member in self.members}) != len(self.members):
+            raise ValueError("duplicate presentation relationship member")
+        if tuple(sorted(self.statuses, key=lambda item: item.status)) != self.statuses:
+            raise ValueError("presentation status counts must be ordered")
+        if sum(item.count for item in self.statuses) != len(self.members):
+            raise ValueError("presentation status count mismatch")
+        if self.mixed_status != (len(self.statuses) > 1):
+            raise ValueError("presentation mixed status mismatch")
+        return self
+
+
+class DiagramPresentation(ClosedRecord):
+    """Versioned display graph linked to the canonical semantic spec."""
+
+    # Keep accepted immutable v6 artifacts readable while publishing the
+    # corrected ordered-status serialization as v7.
+    version: Literal[
+        "6.0.0",
+        "7.0.0",
+        "8.0.0",
+        "9.0.0",
+        "10.0.0",
+        "11.0.0",
+        "12.0.0",
+        "13.0.0",
+        "14.0.0",
+        "15.0.0",
+    ]
+    diagram_id: Id
+    semantic_digest: H
+    edges: Annotated[tuple[PresentationEdge, ...], Field(max_length=4000)]
+    hidden_relationships: Annotated[
+        tuple[RelationshipRef, ...], Field(max_length=20000)
+    ]
+    presentation_digest: H
+
+    @model_validator(mode="after")
+    def valid_digest(self) -> Self:
+        payload = self.model_dump(mode="json", exclude={"presentation_digest"})
+        if self.presentation_digest != digest("ss.diagram.presentation", payload):
+            raise ValueError("diagram presentation digest mismatch")
         return self
 
 
@@ -504,6 +571,10 @@ class LayoutProfile(ClosedRecord):
         "architecture_compound_v1",
         "dependency_layered_v1",
         "static_flow_v1",
+        "system_overview_v2",
+        "component_architecture_v2",
+        "dependency_map_v2",
+        "data_flow_v2",
         "simple_layered_v1",
     ]
     version: Literal["1.0.0"]
@@ -580,7 +651,7 @@ class EdgeRoute(ClosedRecord):
 
 
 class LayoutSpec(ClosedRecord):
-    layout_schema_version: Literal["1.0.0"]
+    layout_schema_version: Literal["1.0.0", "1.1.0"]
     diagram_id: Id
     semantic_digest: H
     profile: LayoutProfile
@@ -595,10 +666,22 @@ class LayoutSpec(ClosedRecord):
     bounds: Box
     fallback: Literal["none", "simple_layered"]
     limitations: tuple[Short, ...]
+    presentation: DiagramPresentation | None = None
     layout_digest: H
+
+    @model_serializer(mode="wrap")
+    def legacy_compatible_dump(
+        self, handler: SerializerFunctionWrapHandler
+    ) -> dict[str, Any]:
+        value = cast(dict[str, Any], handler(self))
+        if self.presentation is None:
+            value.pop("presentation", None)
+        return value
 
     @model_validator(mode="after")
     def valid_digest(self) -> Self:
+        if (self.layout_schema_version == "1.0.0") != (self.presentation is None):
+            raise ValueError("layout presentation schema mismatch")
         expected = digest(
             "ss.diagram.layout", self.model_dump(mode="json", exclude={"layout_digest"})
         )

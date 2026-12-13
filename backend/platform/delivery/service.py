@@ -307,7 +307,7 @@ class DeliveryCoordinator:
                         Work.next_eligible_at <= now,
                         or_(Work.dispatch_until.is_(None), Work.dispatch_until <= now),
                     )
-                    .order_by(Work.next_eligible_at, Work.id)
+                    .order_by(Bundle.created_at.desc(), Work.next_eligible_at, Work.id)
                     .limit(self.budgets.max_items)
                 )
             )

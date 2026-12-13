@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 from typing import TYPE_CHECKING
+from uuid import UUID
 
 from backend.platform.diagrams.configuration import DiagramLimits
 from backend.platform.diagrams.contracts import (
@@ -262,7 +263,15 @@ class DiagramValidator:
         for actual, expected in (
             (tuple(n.id for n in layout.nodes), {n.id for n in spec.nodes}),
             (tuple(g.id for g in layout.groups), {g.id for g in spec.groups}),
-            (tuple(e.edge_id for e in layout.routes), {e.id for e in spec.edges}),
+            (
+                tuple(e.edge_id for e in layout.routes),
+                {
+                    e.id
+                    for e in (
+                        layout.presentation.edges if layout.presentation else spec.edges
+                    )
+                },
+            ),
         ):
             if len(set(actual)) != len(actual) or set(actual) != expected:
                 raise ValueError("layout ID set mismatch")
@@ -287,7 +296,8 @@ class DiagramValidator:
         if len({label.id for label in layout.labels}) != len(layout.labels):
             raise ValueError("duplicate layout label")
         boxes = {item.id: item.box for item in (*layout.nodes, *layout.groups)}
-        edge_ids = {edge.id for edge in spec.edges}
+        visual_edges = layout.presentation.edges if layout.presentation else spec.edges
+        edge_ids = {edge.id for edge in visual_edges}
 
         def inside(x: int, y: int, box: Box = layout.bounds) -> bool:
             return box.x <= x <= box.x + box.width and box.y <= y <= box.y + box.height
@@ -307,17 +317,105 @@ class DiagramValidator:
                 port.point.x, port.point.y, boxes[port.owner_id]
             ):
                 raise ValueError("invalid port owner/bounds")
-        edges = {edge.id: edge for edge in spec.edges}
+        edges = {edge.id: edge for edge in visual_edges}
+        if layout.presentation is not None:
+            presentation = layout.presentation
+            if layout.layout_schema_version != "1.1.0" or (
+                presentation.diagram_id,
+                presentation.semantic_digest,
+            ) != (spec.diagram_id, spec.semantic_digest):
+                raise ValueError("presentation source mismatch")
+            canonical_members = {
+                member.relationship.id: (edge, member)
+                for edge in spec.edges
+                for member in edge.members
+            }
+            displayed: set[UUID] = set()
+            for edge in presentation.edges:
+                bucket = (
+                    "conflicting"
+                    if len(edge.statuses) == 1
+                    and edge.statuses[0].status.value == "conflicting"
+                    else "compatible"
+                )
+                if edge.id != visual_id(
+                    "presentation",
+                    (
+                        spec.diagram_id,
+                        "presentation_edge_v1",
+                        edge.source_visual_id,
+                        edge.target_visual_id,
+                        edge.kind,
+                        bucket,
+                        edge.direction,
+                        edge.members,
+                    ),
+                ):
+                    raise ValueError("presentation edge identity mismatch")
+                if (
+                    edge.source_visual_id not in boxes
+                    or edge.target_visual_id not in boxes
+                    or edge.source_visual_id == edge.target_visual_id
+                ):
+                    raise ValueError("invalid presentation edge endpoints")
+                if edge.direction == "reversed_consumes" and (
+                    spec.template.value != "data_flow" or edge.kind.value != "consumes"
+                ):
+                    raise ValueError("invalid presentation direction override")
+                for ref in edge.members:
+                    canonical = canonical_members.get(ref.id)
+                    if canonical is None or canonical[1].relationship != ref:
+                        raise ValueError("foreign presentation member")
+                    original, member = canonical
+                    if member.kind != edge.kind or ref.id in displayed:
+                        raise ValueError("duplicate or mismatched presentation member")
+                    displayed.add(ref.id)
+                    # The display summary is useful only if it still matches
+                    # the canonical status of every referenced relationship.
+                    expected_source, expected_target = (
+                        (original.target_visual_id, original.source_visual_id)
+                        if edge.direction == "reversed_consumes"
+                        else (original.source_visual_id, original.target_visual_id)
+                    )
+                    if (edge.source_visual_id, edge.target_visual_id) != (
+                        expected_source,
+                        expected_target,
+                    ):
+                        raise ValueError("presentation direction mismatch")
+                actual_statuses: dict[str, int] = {}
+                for ref in edge.members:
+                    status = canonical_members[ref.id][1].status.value
+                    actual_statuses[status] = actual_statuses.get(status, 0) + 1
+                if actual_statuses != {
+                    item.status.value: item.count for item in edge.statuses
+                }:
+                    raise ValueError("presentation status summary mismatch")
+            hidden = {ref.id for ref in presentation.hidden_relationships}
+            if (
+                len(hidden) != len(presentation.hidden_relationships)
+                or hidden & displayed
+            ):
+                raise ValueError("duplicate presentation disclosure")
+            if any(
+                canonical_members.get(ref.id, (None, None))[1] is None
+                or canonical_members[ref.id][1].relationship != ref
+                for ref in presentation.hidden_relationships
+            ):
+                raise ValueError("foreign hidden presentation member")
+            if displayed | hidden != set(canonical_members):
+                raise ValueError("presentation relationship coverage mismatch")
+        elif layout.layout_schema_version != "1.0.0":
+            raise ValueError("missing presentation payload")
         for route in layout.routes:
-            edge = edges[route.edge_id]
+            route_edge = edges[route.edge_id]
             if not inside(
                 route.sections[0].start.x,
                 route.sections[0].start.y,
-                boxes[edge.source_visual_id],
+                boxes[route_edge.source_visual_id],
             ) or not inside(
                 route.sections[-1].end.x,
                 route.sections[-1].end.y,
-                boxes[edge.target_visual_id],
+                boxes[route_edge.target_visual_id],
             ):
                 raise ValueError("invalid static edge direction/endpoints")
             if any(

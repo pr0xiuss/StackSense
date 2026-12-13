@@ -8,21 +8,28 @@ from __future__ import annotations
 
 import ctypes
 import errno
-import fcntl
 import hashlib
 import os
-import pwd
 import selectors
+import shutil
 import signal
 import stat
 import subprocess
+import sys
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, ExitStack, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
-from time import monotonic
+from time import monotonic, time
 from typing import Literal, Protocol
 from uuid import UUID, uuid4
+
+if sys.platform != "win32":
+    import fcntl
+    import pwd
+else:
+    fcntl = None  # type: ignore[assignment]
+    pwd = None  # type: ignore[assignment]
 
 from backend.platform.delivery.artifacts import (
     GeneratedArtifactStore as SharedGeneratedArtifactStore,
@@ -42,8 +49,56 @@ from backend.platform.diagrams.contracts import (
 from backend.platform.diagrams.model import canonical_bytes, load_json
 
 STORE_ROOT = Path("/var/lib/stacksense/diagrams")
-READONLY = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW
-DIRECTORY = READONLY | os.O_DIRECTORY
+READONLY = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+DIRECTORY = READONLY | getattr(os, "O_DIRECTORY", 0)
+
+
+def resolve_store_root(configured_root: str | Path | None = None) -> Path:
+    """Resolve the diagram artifact root without hardcoding a single OS path."""
+    if configured_root is None:
+        return STORE_ROOT
+    text = str(configured_root).strip()
+    if not text:
+        return STORE_ROOT
+    return Path(text).expanduser().resolve()
+
+
+def _reject_symlink(path: Path) -> None:
+    if path.is_symlink():
+        raise ValueError("diagram_integrity_error")
+    if path.exists():
+        info = path.lstat()
+        if stat.S_ISLNK(info.st_mode):
+            raise ValueError("diagram_integrity_error")
+
+
+def _safe_child(parent: Path, name: str) -> Path:
+    if not name or "/" in name or "\\" in name or name in (".", ".."):
+        raise ValueError("diagram_input_invalid")
+    candidate = parent / name
+    _reject_symlink(candidate)
+    return candidate
+
+
+def _read_hash_path(
+    path: Path,
+    size: int,
+    expected: str,
+    *,
+    deadline: float | None = None,
+) -> bytes:
+    if deadline is not None and monotonic() >= deadline:
+        raise TimeoutError("diagram_timeout")
+    _reject_symlink(path)
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_size != size:
+        raise ValueError("diagram_integrity_error")
+    data = path.read_bytes()
+    if len(data) != size or hashlib.sha256(data).hexdigest() != expected:
+        raise ValueError("diagram_integrity_error")
+    if deadline is not None and monotonic() >= deadline:
+        raise TimeoutError("diagram_timeout")
+    return data
 
 
 def _proof_checkpoint(checkpoint: str, generation: UUID) -> None:
@@ -122,8 +177,15 @@ class AcceptedReadAuthority(Protocol):
 
 
 class LocalGeneratedArtifactStore:
-    def __init__(self, authority: AcceptedReadAuthority, limits: DiagramLimits) -> None:
+    def __init__(
+        self,
+        authority: AcceptedReadAuthority,
+        limits: DiagramLimits,
+        *,
+        store_root: str | Path | None = None,
+    ) -> None:
         self.authority, self.limits = authority, limits
+        self.store_root = resolve_store_root(store_root)
 
     def open_exact(
         self,
@@ -146,7 +208,56 @@ class LocalGeneratedArtifactStore:
         lease = ExitStack()
         try:
             expected = lease.enter_context(self.authority.pinned(scope, reference))
-            root = os.open(STORE_ROOT / "sealed", DIRECTORY)
+            sealed_root = self.store_root / "sealed"
+            if sys.platform == "win32":
+                _reject_symlink(self.store_root)
+                _reject_symlink(sealed_root)
+                gen_dir = _safe_child(sealed_root, str(reference.generation_id))
+                if not gen_dir.is_dir():
+                    raise ValueError("diagram_generation_unavailable")
+                data = _read_hash_path(
+                    _safe_child(gen_dir, "manifest.json"),
+                    reference.size_bytes,
+                    reference.digests.content,
+                    deadline=read_deadline,
+                )
+                manifest = DiagramArtifactManifest.from_bytes(
+                    data, max_bytes=self.limits.max_manifest_bytes
+                )
+                if manifest != expected or manifest.to_bytes() != data:
+                    raise ValueError("diagram_integrity_error")
+                DiagramArtifactDescriptor(manifest=manifest, reference=reference)
+                descriptor = next(m for m in manifest.members if m.member == member)
+                cap = {
+                    "spec": self.limits.max_spec_bytes,
+                    "layout": self.limits.max_layout_bytes,
+                    "members": self.limits.max_members_bytes,
+                    "svg": self.limits.max_svg_bytes,
+                }[member]
+                if (
+                    descriptor.size_bytes > cap
+                    or sum(m.size_bytes for m in manifest.members)
+                    > self.limits.max_total_member_bytes
+                ):
+                    raise ValueError("diagram_limit_exceeded")
+                result = _read_hash_path(
+                    _safe_child(gen_dir, descriptor.file_name),
+                    descriptor.size_bytes,
+                    descriptor.sha256,
+                    deadline=read_deadline,
+                )
+                self.authority.recheck(scope, reference)
+                if monotonic() >= read_deadline:
+                    raise TimeoutError("diagram_timeout")
+                return _VerifiedBytesHandle(
+                    result,
+                    lease.pop_all(),
+                    self.authority,
+                    scope,
+                    reference,
+                    monotonic() + self.limits.stream_seconds,
+                )
+            root = os.open(sealed_root, DIRECTORY)
             directory = None
             try:
                 directory = os.open(
@@ -208,6 +319,8 @@ class LocalGeneratedArtifactStore:
 
 class CandidateArtifactWriter:
     """Fixed, seal-only process invocation. Never grants worker deletion authority."""
+
+    store_root: Path = STORE_ROOT
 
     def stage(
         self,
@@ -763,3 +876,199 @@ class PrincipalSealer:
                 if directory is not None:
                     os.close(directory)
                 os.close(root)
+
+
+class PortableCandidateWriter:
+    """Cross-platform, write-once artifact writer for configurable artifact roots.
+
+    Used in portable runtime mode (developer Linux/Windows and single-machine CI).
+    Preserves atomic staging, digest/size verification, symlink rejection, and
+    non-overwriting sealed directories without requiring root or sudo.
+    """
+
+    def __init__(self, store_root: str | Path | None = None) -> None:
+        self.store_root = resolve_store_root(store_root)
+        self.ensure_layout()
+
+    def ensure_layout(self) -> None:
+        _reject_symlink(self.store_root)
+        self.store_root.mkdir(parents=True, exist_ok=True)
+        for sub in ("staging", "sealed", "locks"):
+            child = self.store_root / sub
+            _reject_symlink(child)
+            child.mkdir(mode=0o750, exist_ok=True)
+
+    def stage(
+        self,
+        request: SealRequest,
+        manifest: bytes,
+        payloads: dict[str, bytes],
+        deadline: float,
+        checkpoint: Callable[[], None],
+    ) -> None:
+        expected = {m.member for m in request.members}
+        if (
+            set(payloads) != expected
+            or hashlib.sha256(manifest).hexdigest() != request.manifest_sha256
+        ):
+            raise ValueError("diagram_integrity_error")
+        self.ensure_layout()
+        staging_root = self.store_root / "staging"
+        gen_dir = _safe_child(staging_root, str(request.generation_id))
+        gen_dir.mkdir(mode=0o750, exist_ok=True)
+        values: dict[str, bytes] = {
+            "manifest.json": manifest,
+            **{m.file_name: payloads[m.member] for m in request.members},
+        }
+        for name, data in values.items():
+            checkpoint()
+            if monotonic() >= deadline:
+                raise TimeoutError("diagram_timeout")
+            target = _safe_child(gen_dir, name)
+            try:
+                flags = (
+                    os.O_WRONLY
+                    | os.O_CREAT
+                    | os.O_EXCL
+                    | getattr(os, "O_BINARY", 0)
+                    | getattr(os, "O_CLOEXEC", 0)
+                    | getattr(os, "O_NOFOLLOW", 0)
+                )
+                fd = os.open(target, flags, 0o640)
+            except FileExistsError:
+                if (
+                    _read_hash_path(
+                        target,
+                        len(data),
+                        hashlib.sha256(data).hexdigest(),
+                        deadline=deadline,
+                    )
+                    != data
+                ):
+                    raise ValueError("diagram_integrity_error") from None
+                continue
+            try:
+                offset = 0
+                while offset < len(data):
+                    checkpoint()
+                    if monotonic() >= deadline:
+                        raise TimeoutError("diagram_timeout")
+                    offset += os.write(fd, data[offset : offset + 65536])
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        if {p.name for p in gen_dir.iterdir()} != set(values):
+            raise ValueError("diagram_integrity_error")
+
+    def seal(
+        self, request: SealRequest, deadline: float, checkpoint: Callable[[], None]
+    ) -> SealProof:
+        checkpoint()
+        if monotonic() >= deadline:
+            raise TimeoutError("diagram_timeout")
+        self.ensure_layout()
+        sealed_root = self.store_root / "sealed"
+        staging_dir = _safe_child(
+            self.store_root / "staging", str(request.generation_id)
+        )
+        final_dir = _safe_child(sealed_root, str(request.generation_id))
+        entries = (
+            ("manifest.json", request.manifest_size, request.manifest_sha256),
+            *((m.file_name, m.size_bytes, m.sha256) for m in request.members),
+        )
+        if final_dir.exists():
+            # Never overwrite an existing accepted generation; verify exact match.
+            self.verify(request, deadline)
+            info = final_dir.lstat()
+            return SealProof(
+                verification_version="1.0.0",
+                manifest_sha256=request.manifest_sha256,
+                member_set_digest=hashlib.sha256(
+                    canonical_bytes(request.members)
+                ).hexdigest(),
+                physical_object_id=f"{info.st_dev}:{info.st_ino}",
+                sealed_at=datetime.now(UTC),
+            )
+        if not staging_dir.is_dir():
+            raise ValueError("diagram_store_unavailable")
+        if {p.name for p in staging_dir.iterdir()} != {e[0] for e in entries}:
+            raise ValueError("diagram_integrity_error")
+        verified: dict[str, bytes] = {}
+        for name, size, sha in entries:
+            checkpoint()
+            verified[name] = _read_hash_path(
+                _safe_child(staging_dir, name), size, sha, deadline=deadline
+            )
+        temp_dir = _safe_child(
+            sealed_root, f".tmp-{request.generation_id}-{uuid4().hex}"
+        )
+        temp_dir.mkdir(mode=0o750)
+        try:
+            for name, data in verified.items():
+                checkpoint()
+                target = _safe_child(temp_dir, name)
+                flags = (
+                    os.O_WRONLY
+                    | os.O_CREAT
+                    | os.O_EXCL
+                    | getattr(os, "O_BINARY", 0)
+                    | getattr(os, "O_CLOEXEC", 0)
+                    | getattr(os, "O_NOFOLLOW", 0)
+                )
+                fd = os.open(target, flags, 0o640)
+                try:
+                    offset = 0
+                    while offset < len(data):
+                        offset += os.write(fd, data[offset : offset + 65536])
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+                os.chmod(target, 0o444 if sys.platform != "win32" else stat.S_IREAD)
+            if sys.platform != "win32":
+                os.chmod(temp_dir, 0o555)
+            os.replace(temp_dir, final_dir)
+        except BaseException:
+            if temp_dir.exists():
+                if sys.platform != "win32":
+                    os.chmod(temp_dir, 0o700)
+                shutil.rmtree(temp_dir, ignore_errors=True)
+            raise
+        shutil.rmtree(staging_dir, ignore_errors=True)
+        info = final_dir.lstat()
+        return SealProof(
+            verification_version="1.0.0",
+            manifest_sha256=request.manifest_sha256,
+            member_set_digest=hashlib.sha256(
+                canonical_bytes(request.members)
+            ).hexdigest(),
+            physical_object_id=f"{info.st_dev}:{info.st_ino}",
+            sealed_at=datetime.now(UTC),
+        )
+
+    def verify(self, request: SealRequest, deadline: float) -> None:
+        sealed_dir = _safe_child(self.store_root / "sealed", str(request.generation_id))
+        if not sealed_dir.is_dir():
+            raise ValueError("diagram_generation_unavailable")
+        entries = (
+            ("manifest.json", request.manifest_size, request.manifest_sha256),
+            *((m.file_name, m.size_bytes, m.sha256) for m in request.members),
+        )
+        if {p.name for p in sealed_dir.iterdir()} != {e[0] for e in entries}:
+            raise ValueError("diagram_integrity_error")
+        for name, size, sha in entries:
+            _read_hash_path(_safe_child(sealed_dir, name), size, sha, deadline=deadline)
+
+    def cleanup_abandoned_staging(self, *, max_age_seconds: int = 3600) -> int:
+        """Remove abandoned staging directories without ever touching sealed/."""
+        staging_root = self.store_root / "staging"
+        if not staging_root.is_dir():
+            return 0
+        cutoff = time() - max_age_seconds
+        removed = 0
+        for child in staging_root.iterdir():
+            if child.is_symlink() or not child.is_dir():
+                continue
+            if child.lstat().st_mtime <= cutoff:
+                shutil.rmtree(child, ignore_errors=True)
+                removed += 1
+        return removed

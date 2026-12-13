@@ -19,6 +19,7 @@ export { DIAGRAM_TEMPLATES };
 export function useIntelligenceDiagram(versionId, {
   projectId,
   initialTemplate = 'system_overview',
+  delivery = null,
 } = {}) {
   const [template, setTemplate] = useState(initialTemplate);
   const [collection, setCollection] = useState(null);
@@ -32,6 +33,8 @@ export function useIntelligenceDiagram(versionId, {
 
   const isMountedRef = useRef(true);
   const abortControllerRef = useRef(null);
+  const preparedCacheRef = useRef(new Map());
+  const automaticLoadRef = useRef(null);
 
   // 1. Fetch DiagramCollection (collection of all 4 templates)
   const fetchCollection = useCallback(async () => {
@@ -85,10 +88,14 @@ export function useIntelligenceDiagram(versionId, {
         return;
       }
       if (targetGenId && targetGenId !== activeGenId) throw new Error('Diagram generation changed.');
-      const result = await diagramService.exportDiagramJson(versionId, targetTemplate, activeGenId, {
-        projectId,
-        signal: controller.signal,
-      });
+      const cacheKey = `${projectId}:${versionId}:${targetTemplate}:${activeGenId}`;
+      let result = preparedCacheRef.current.get(cacheKey);
+      if (!result) {
+        result = await diagramService.exportDiagramJson(versionId, targetTemplate, activeGenId, {
+          projectId,
+          signal: controller.signal,
+        });
+      }
 
       if (!isMountedRef.current || controller.signal.aborted) return;
 
@@ -97,6 +104,7 @@ export function useIntelligenceDiagram(versionId, {
           ref.scope.architecture_version_id !== versionId || result.spec.template !== targetTemplate) {
         throw new Error('Diagram scope or generation mismatch.');
       }
+      preparedCacheRef.current.set(cacheKey, result);
       setSelectedGenerationId(activeGenId);
       setPrepared(result);
       setError(null);
@@ -112,9 +120,16 @@ export function useIntelligenceDiagram(versionId, {
     }
   }, [versionId, projectId]);
 
+  const activeDeliveryItem = delivery?.diagrams?.find((d) => d.template === template);
+  const activeDeliveryState = activeDeliveryItem?.state || null;
+  const activeDeliveryGenId = activeDeliveryItem?.reference?.generation_id || null;
+
   // Load when template or version changes
   useEffect(() => {
     isMountedRef.current = true;
+    if (activeDeliveryState === 'COMPLETED') {
+      automaticLoadRef.current = JSON.stringify([projectId, versionId, template, activeDeliveryGenId]);
+    }
     loadDiagram(template, null);
 
     return () => {
@@ -125,6 +140,24 @@ export function useIntelligenceDiagram(versionId, {
       }
     };
   }, [template, versionId, projectId]);
+
+  useEffect(() => {
+    if (activeDeliveryState !== 'COMPLETED') {
+      automaticLoadRef.current = null;
+      return;
+    }
+    if (loading) return;
+    const needsLoad = !prepared || (activeDeliveryGenId && selectedGenerationId !== activeDeliveryGenId);
+    if (!needsLoad) return;
+    // A permanent read failure must not cause an unbounded request loop just
+    // because delivery remains COMPLETED. A new generation or an explicit
+    // Retry Loading action still gets its own attempt.
+    const key = JSON.stringify([projectId, versionId, template, activeDeliveryGenId]);
+    if (automaticLoadRef.current === key) return;
+    automaticLoadRef.current = key;
+    fetchCollection();
+    loadDiagram(template, activeDeliveryGenId);
+  }, [activeDeliveryState, activeDeliveryGenId, projectId, versionId, template, loading, prepared, selectedGenerationId, fetchCollection, loadDiagram]);
 
   // Callbacks for DiagramView
   const requestView = useCallback(async (body, signal) => {

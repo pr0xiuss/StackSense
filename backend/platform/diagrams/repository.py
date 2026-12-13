@@ -92,7 +92,7 @@ def metadata_session(engine: Engine, seconds: int = 5) -> Iterator[Session]:
         connections.append(raw)
         ms = max(1, int((deadline - monotonic()) * 1000))
         connection.exec_driver_sql(f"SET LOCAL statement_timeout={ms}")
-        connection.exec_driver_sql(f"SET LOCAL lock_timeout={min(ms,1000)}")
+        connection.exec_driver_sql(f"SET LOCAL lock_timeout={min(ms, 1000)}")
 
     def cancel() -> None:
         if done.wait(max(0, deadline - monotonic())):

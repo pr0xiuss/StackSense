@@ -23,6 +23,7 @@ describe('injected-data diagram presentation', () => {
     const props = { prepared, requestMembers, requestView: vi.fn(), onSelect, onExport, onError: vi.fn() };
     render(<DiagramView {...props} />);
     await screen.findByRole('tab', { name: 'Diagram map' });
+    expect(screen.getByText(`${prepared.spec.nodes.length + prepared.spec.groups.length} summary elements · ${prepared.layout.presentation?.edges?.length ?? prepared.spec.edges.length} grouped connections · ${prepared.spec.coverage.view_state.replaceAll('_', ' ')}`)).toBeInTheDocument();
     // Wait for the mocked onInit effect and initial fit before measuring
     // additional camera calls. Late-init selection is covered separately.
     await waitFor(() => expect(camera.fitView).toHaveBeenCalled());

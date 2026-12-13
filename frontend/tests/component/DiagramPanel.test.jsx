@@ -37,7 +37,7 @@ vi.mock('../../src/components/diagrams/DiagramCanvas.jsx', () => ({
   DiagramCanvas: ({ spec, onSelect }) => <div data-testid="local-canvas">{spec.template}<button onClick={() => onSelect(spec.nodes[0].entity)}>Select local node</button></div>,
 }));
 vi.mock('../../src/components/intelligence/OverviewCanvas.jsx', () => ({
-  OverviewCanvas: ({ spec, onSelect, onSelectGroup, onShowDetails }) => <div data-testid="local-canvas">{spec.template}<button onClick={() => onSelect(spec.nodes[0].entity)}>Select local node</button><button onClick={() => onSelectGroup({ label: 'Services', boundary: 'Application', members: Array.from({ length: 25 }, (_, i) => ({ ...spec.nodes[0], id: `member-${i}` })) })}>Select group</button><button onClick={onShowDetails}>Open boundary</button></div>,
+  OverviewCanvas: ({ spec, onSelect, onSelectGroup, onShowDetails }) => <div data-testid="local-overview-canvas">{spec.template}<button onClick={() => onSelect(spec.nodes[0].entity)}>Select local node</button><button onClick={() => onSelectGroup({ label: 'Services', boundary: 'Application', members: Array.from({ length: 25 }, (_, i) => ({ ...spec.nodes[0], id: `member-${i}` })) })}>Select group</button><button onClick={onShowDetails}>Open boundary</button></div>,
 }));
 
 describe('DiagramPanel Component', () => {
@@ -161,35 +161,31 @@ describe('DiagramPanel Component', () => {
     });
     render(<DiagramPanel versionId={versionId} projectId={projectId} />);
     expect(await screen.findByTestId('local-canvas')).toHaveTextContent('system_overview');
-    expect(diagramService.getLocalSpec).toHaveBeenCalledWith(versionId, 'system_overview', expect.objectContaining({ projectId }));
-    expect(diagramService.getLocalPreview).not.toHaveBeenCalled();
+    expect(diagramService.getLocalPreview).toHaveBeenCalledWith(versionId, 'system_overview', expect.objectContaining({ projectId }));
+    expect(diagramService.getLocalSpec).not.toHaveBeenCalled();
     expect(screen.getByText(/not a published artifact/i)).toBeInTheDocument();
     expect(diagramService.exportDiagramJson).not.toHaveBeenCalled();
   });
 
-  it('navigates large scoped groups without silently discarding members', async () => {
+  it('renders the initial preview with its prepared backend geometry', async () => {
     diagramService.getDiagramSummary.mockResolvedValueOnce({ template: 'system_overview', availability: 'NOT_SCHEDULED', reference: null });
     render(<DiagramPanel versionId={versionId} projectId={projectId} />);
-    fireEvent.click(await screen.findByRole('button', { name: 'Select group' }));
-    fireEvent.click(screen.getByRole('button', { name: 'Explore group', exact: true }));
-    expect(screen.getByText(/Page 1 of 2 · 25 members/)).toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: 'Next', exact: true }));
-    expect(screen.getByText(/Page 2 of 2 · 25 members/)).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Next', exact: true })).toBeDisabled();
+    expect(await screen.findByTestId('local-canvas')).toHaveTextContent('system_overview');
+    expect(screen.queryByTestId('local-overview-canvas')).not.toBeInTheDocument();
+    expect(diagramService.getLocalPreview).toHaveBeenCalledTimes(1);
+    expect(diagramService.getLocalSpec).not.toHaveBeenCalled();
   });
 
-  it('loads the full layout only on demand and rejects a changed spec', async () => {
+  it('rejects a preview whose saved geometry belongs to a different spec', async () => {
     diagramService.getDiagramSummary.mockResolvedValueOnce({ template: 'system_overview', availability: 'NOT_SCHEDULED', reference: null });
     diagramService.getLocalPreview.mockImplementationOnce(async () => {
       const result = diagramFixture();
       return { mode: 'local_unpublished', svg_base64: 'PHN2Zz4=', ...result, spec: { ...result.spec, semantic_digest: 'changed' } };
     });
     render(<DiagramPanel versionId={versionId} projectId={projectId} />);
-    await screen.findByTestId('local-canvas');
-    expect(diagramService.getLocalPreview).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole('button', { name: 'Full diagram' }));
-    expect(await screen.findByText(/Diagram changed during generation/)).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Full diagram' })).toHaveAttribute('aria-pressed', 'false');
+    expect(await screen.findByRole('alert')).toHaveTextContent(/Diagram changed during generation/);
+    expect(screen.queryByTestId('local-canvas')).not.toBeInTheDocument();
+    expect(diagramService.getLocalPreview).toHaveBeenCalledTimes(1);
   });
 
   it('requests an exact-version bounded entity view and returns to its parent', async () => {
@@ -203,7 +199,7 @@ describe('DiagramPanel Component', () => {
     }));
     fireEvent.click(screen.getByRole('button', { name: /Previous view/ }));
     expect(screen.queryByText(/bounded one-hop view/)).not.toBeInTheDocument();
-    expect(diagramService.getLocalPreview).not.toHaveBeenCalled();
+    expect(diagramService.getLocalPreview).toHaveBeenCalledTimes(1);
   });
 
   it('browses the exact canonical version and opens an entity outside the initial diagram', async () => {
@@ -223,8 +219,7 @@ describe('DiagramPanel Component', () => {
     diagramService.getDiagramSummary.mockResolvedValueOnce({ template: 'system_overview', availability: 'NOT_SCHEDULED', reference: null });
     const scoped = diagramFixture();
     scoped.spec.nodes = [{ ...scoped.spec.nodes[0], id: 'scoped-node', name: 'Scoped only' }];
-    diagramService.getLocalSpec.mockResolvedValueOnce({ mode: 'local_unpublished', spec: fixture.spec })
-      .mockResolvedValueOnce({ mode: 'local_unpublished', spec: scoped.spec });
+    diagramService.getLocalSpec.mockResolvedValueOnce({ mode: 'local_unpublished', spec: scoped.spec });
     render(<DiagramPanel versionId={versionId} projectId={projectId} />);
     fireEvent.click(await screen.findByRole('button', { name: 'Select local node' }));
     fireEvent.click(screen.getByRole('button', { name: 'Explore this entity' }));
@@ -232,16 +227,17 @@ describe('DiagramPanel Component', () => {
     expect(screen.getByRole('option', { name: /Scoped only/ })).toBeInTheDocument();
     fireEvent.change(selector, { target: { value: 'scoped-node' } });
     expect(screen.getByText(/bounded one-hop view/)).toBeInTheDocument();
-    expect(diagramService.getLocalPreview).not.toHaveBeenCalled();
+    expect(diagramService.getLocalPreview).toHaveBeenCalledTimes(1);
   });
 
   it('explains an empty local diagram instead of rendering a blank canvas', async () => {
     diagramService.getDiagramSummary.mockResolvedValueOnce({
       template: 'system_overview', availability: 'NOT_SCHEDULED', reference: null,
     });
-    diagramService.getLocalSpec.mockImplementationOnce(async () => {
+    diagramService.getLocalPreview.mockImplementationOnce(async () => {
       const result = diagramFixture();
-      return { mode: 'local_unpublished', svg_base64: 'PHN2Zz4=', ...result, spec: { ...result.spec, nodes: [], groups: [], edges: [] } };
+      const spec = { ...result.spec, nodes: [], groups: [], edges: [] };
+      return { mode: 'local_unpublished', svg_base64: 'PHN2Zz4=', ...result, spec, layout: { ...result.layout, semantic_digest: spec.semantic_digest } };
     });
     render(<DiagramPanel versionId={versionId} projectId={projectId} />);
     expect(await screen.findByText('No elements available for this diagram')).toBeInTheDocument();
@@ -251,9 +247,10 @@ describe('DiagramPanel Component', () => {
 
   it('does not equate missing data-flow evidence with absence of data movement', async () => {
     diagramService.getDiagramSummary.mockImplementation(async (_version, template) => ({ template, availability: 'NOT_SCHEDULED', reference: null }));
-    diagramService.getLocalSpec.mockImplementation(async (_version, template) => {
+    diagramService.getLocalPreview.mockImplementation(async (_version, template) => {
       const result = diagramFixture(template);
-      return { mode: 'local_unpublished', spec: { ...result.spec, nodes: [], groups: [], edges: [] } };
+      const spec = { ...result.spec, nodes: [], groups: [], edges: [] };
+      return { mode: 'local_unpublished', svg_base64: 'PHN2Zz4=', ...result, spec, layout: { ...result.layout, semantic_digest: spec.semantic_digest } };
     });
     render(<DiagramPanel versionId={versionId} projectId={projectId} />);
     fireEvent.click(screen.getByRole('tab', { name: /Data Flow/i }));
@@ -268,47 +265,44 @@ describe('DiagramPanel Component', () => {
     expect(diagramService.getLocalSpec).not.toHaveBeenCalled();
   });
 
-  it('starts local generation if the published status request times out', async () => {
+  it('does not start local generation if the published status request times out', async () => {
     const error = Object.assign(new Error('Upstream request timed out.'), { status: 504 });
     diagramService.getDiagramSummary.mockRejectedValueOnce(error);
     render(<DiagramPanel versionId={versionId} projectId={projectId} />);
-    expect(await screen.findByTestId('local-canvas')).toHaveTextContent('system_overview');
-    expect(diagramService.getLocalSpec).toHaveBeenCalledWith(versionId, 'system_overview', expect.objectContaining({ projectId }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Upstream request timed out.');
+    expect(diagramService.getLocalSpec).not.toHaveBeenCalled();
+    expect(diagramService.getLocalPreview).not.toHaveBeenCalled();
   });
 
-  it('shows the canonical preview when diagram storage is unavailable', async () => {
+  it('does not show a preview when diagram storage is unavailable', async () => {
     diagramService.getDiagramSummary.mockResolvedValueOnce({
       template: 'system_overview', availability: 'UNAVAILABLE',
       reason: 'diagram_store_unavailable', reference: null,
     });
     render(<DiagramPanel versionId={versionId} projectId={projectId} />);
-    expect(await screen.findByTestId('local-canvas')).toHaveTextContent('system_overview');
+    expect(await screen.findByRole('alert')).toHaveTextContent('Diagram Unavailable');
+    expect(diagramService.getLocalSpec).not.toHaveBeenCalled();
+    expect(diagramService.getLocalPreview).not.toHaveBeenCalled();
     expect(diagramService.exportDiagramJson).not.toHaveBeenCalled();
   });
 
-  it('generates the selected template locally when storage is unavailable', async () => {
+  it('does not generate templates locally when storage is unavailable', async () => {
     diagramService.getDiagramSummary.mockImplementation(async (_id, template) => ({
       template, availability: 'UNAVAILABLE', reason: 'diagram_store_unavailable', reference: null,
     }));
     render(<DiagramPanel versionId={versionId} projectId={projectId} />);
-    await screen.findByTestId('local-canvas');
-    fireEvent.change(screen.getByRole('searchbox', { name: 'Search' }), { target: { value: fixture.spec.nodes[0].name } });
-    expect(screen.getByRole('option', { name: new RegExp(fixture.spec.nodes[0].name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')) })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Download full SVG' })).toBeEnabled();
-    expect(screen.getByRole('button', { name: 'Download full JSON' })).toBeEnabled();
-    fireEvent.click(screen.getByRole('button', { name: 'Select local node' }));
-    expect(screen.getByLabelText('Selected element')).toHaveTextContent(fixture.spec.nodes[0].name);
+    expect(await screen.findByRole('alert')).toHaveTextContent('Diagram Unavailable');
+    expect(diagramService.getLocalSpec).not.toHaveBeenCalled();
+    expect(diagramService.getLocalPreview).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole('tab', { name: /Dependency Map/i }));
-    await waitFor(() => expect(screen.getByTestId('local-canvas')).toHaveTextContent('dependency_map'));
-    expect(diagramService.getLocalSpec).toHaveBeenCalledWith(versionId, 'dependency_map', expect.objectContaining({ projectId }));
-    fireEvent.click(screen.getByRole('tab', { name: /System Overview/i }));
-    await waitFor(() => expect(screen.getByTestId('local-canvas')).toHaveTextContent('system_overview'));
-    expect(diagramService.getLocalSpec).toHaveBeenCalledTimes(2);
+    expect(await screen.findByRole('alert')).toHaveTextContent('Diagram Unavailable');
+    expect(diagramService.getLocalSpec).not.toHaveBeenCalled();
+    expect(diagramService.getLocalPreview).not.toHaveBeenCalled();
   });
 
   it('downloads the local JSON without claiming a published generation', async () => {
     diagramService.getDiagramSummary.mockResolvedValueOnce({
-      template: 'system_overview', availability: 'UNAVAILABLE', reason: 'diagram_store_unavailable', reference: null,
+      template: 'system_overview', availability: 'NOT_SCHEDULED', reference: null,
     });
     const create = vi.fn(() => 'blob:local-diagram');
     const revoke = vi.fn();
@@ -327,5 +321,171 @@ describe('DiagramPanel Component', () => {
       if (originalCreate) Object.defineProperty(URL, 'createObjectURL', originalCreate); else delete URL.createObjectURL;
       if (originalRevoke) Object.defineProperty(URL, 'revokeObjectURL', originalRevoke); else delete URL.revokeObjectURL;
     }
+  });
+
+  it('displays per-template delivery states and never falls back to local renderer when pipeline is active', async () => {
+    diagramService.getDiagramSummary.mockResolvedValue({
+      template: 'system_overview',
+      availability: 'WAITING',
+      reason: 'waiting_on_overview',
+      reference: null,
+    });
+    const delivery = {
+      diagrams: [
+        { template: 'system_overview', state: 'RUNNING', reason: null, retry_allowed: false, work_id: 'w1' },
+        { template: 'component_architecture', state: 'PENDING', reason: 'waiting_on_overview', retry_allowed: false, work_id: 'w2' },
+        { template: 'dependency_map', state: 'QUEUED', reason: null, retry_allowed: false, work_id: 'w3' },
+        { template: 'data_flow', state: 'RETRYING', reason: 'transient_layout_error', retry_allowed: false, work_id: 'w4' },
+      ],
+    };
+    render(<DiagramPanel versionId={versionId} projectId={projectId} delivery={delivery} />);
+
+    expect(await screen.findByText(/System Overview: Running/i)).toBeInTheDocument();
+    expect(diagramService.getLocalSpec).not.toHaveBeenCalled();
+    expect(diagramService.getLocalPreview).not.toHaveBeenCalled();
+    expect(screen.getByText('Waiting')).toBeInTheDocument();
+    expect(screen.getByText('Queued')).toBeInTheDocument();
+    expect(screen.getByText('Retrying')).toBeInTheDocument();
+    expect(screen.queryByTestId('local-canvas')).not.toBeInTheDocument();
+    expect(diagramService.getLocalSpec).not.toHaveBeenCalled();
+  });
+
+  it('automatically loads an accepted diagram as soon as delivery transitions to COMPLETED', async () => {
+    diagramService.getDiagramSummary
+      .mockResolvedValueOnce({ template: 'system_overview', availability: 'WAITING', reference: null })
+      .mockResolvedValueOnce({ template: 'system_overview', availability: 'READY', reference: fixture.descriptor.reference });
+
+    const { rerender } = render(
+      <DiagramPanel
+        versionId={versionId}
+        projectId={projectId}
+        delivery={{ diagrams: [{ template: 'system_overview', state: 'RUNNING', work_id: 'w1' }] }}
+      />
+    );
+    expect(await screen.findByText(/System Overview: Running/i)).toBeInTheDocument();
+
+    rerender(
+      <DiagramPanel
+        versionId={versionId}
+        projectId={projectId}
+        delivery={{
+          diagrams: [{ template: 'system_overview', state: 'COMPLETED', work_id: 'w1', reference: fixture.descriptor.reference }],
+        }}
+      />
+    );
+
+    expect(await screen.findByTestId('mock-diagram-view')).toHaveTextContent('system_overview');
+    expect(diagramService.exportDiagramJson).toHaveBeenCalledTimes(1);
+    expect(diagramService.getLocalSpec).not.toHaveBeenCalled();
+    expect(diagramService.getLocalPreview).not.toHaveBeenCalled();
+  });
+
+  it('does not continuously retry a failed accepted-artifact read', async () => {
+    diagramService.exportDiagramJson.mockRejectedValue(new Error('Artifact unavailable'));
+    render(<DiagramPanel versionId={versionId} projectId={projectId} delivery={{
+      diagrams: [{ template: 'system_overview', state: 'COMPLETED', work_id: 'w1', reference: fixture.descriptor.reference }],
+    }} />);
+    expect(await screen.findByText('Artifact unavailable')).toBeInTheDocument();
+    expect(diagramService.exportDiagramJson).toHaveBeenCalledTimes(1);
+    const count = diagramService.exportDiagramJson.mock.calls.length;
+    await new Promise(resolve => setTimeout(resolve, 100));
+    expect(diagramService.exportDiagramJson).toHaveBeenCalledTimes(count);
+    fireEvent.click(screen.getByRole('button', { name: 'Retry Loading' }));
+    await waitFor(() => expect(diagramService.exportDiagramJson).toHaveBeenCalledTimes(count + 1));
+  });
+
+  it('reuses cached accepted generation when switching between templates', async () => {
+    diagramService.getDiagramSummary.mockImplementation(async (_v, tpl) => ({
+      template: tpl,
+      availability: 'READY',
+      reference: diagramFixture(tpl).descriptor.reference,
+    }));
+
+    render(<DiagramPanel versionId={versionId} projectId={projectId} />);
+    await waitFor(() => expect(screen.getByTestId('mock-diagram-view')).toHaveTextContent('system_overview'));
+    expect(diagramService.exportDiagramJson).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole('tab', { name: /Component Architecture/i }));
+    await waitFor(() => expect(screen.getByTestId('mock-diagram-view')).toHaveTextContent('component_architecture'));
+    expect(diagramService.exportDiagramJson).toHaveBeenCalledTimes(2);
+
+    fireEvent.click(screen.getByRole('tab', { name: /System Overview/i }));
+    await waitFor(() => expect(screen.getByTestId('mock-diagram-view')).toHaveTextContent('system_overview'));
+    expect(diagramService.exportDiagramJson).toHaveBeenCalledTimes(2);
+  });
+
+  it('reopens the same accepted generation in a fresh panel instance without preview generation', async () => {
+    const accepted = fixture.descriptor.reference;
+    const delivery = {
+      diagrams: [{
+        template: 'system_overview',
+        state: 'COMPLETED',
+        work_id: 'accepted-work',
+        reference: accepted,
+      }],
+    };
+    const firstSession = render(
+      <DiagramPanel versionId={versionId} projectId={projectId} delivery={delivery} />
+    );
+    expect(await screen.findByTestId('mock-diagram-view')).toHaveTextContent('system_overview');
+    firstSession.unmount();
+
+    render(
+      <DiagramPanel versionId={versionId} projectId={projectId} delivery={delivery} />
+    );
+    expect(await screen.findByTestId('mock-diagram-view')).toHaveTextContent('system_overview');
+    expect(diagramService.getDiagramSummary).toHaveBeenCalledTimes(2);
+    expect(diagramService.exportDiagramJson).toHaveBeenCalledTimes(2);
+    expect(diagramService.exportDiagramJson).toHaveBeenLastCalledWith(
+      versionId,
+      'system_overview',
+      accepted.generation_id,
+      expect.objectContaining({ projectId })
+    );
+    expect(diagramService.getLocalPreview).not.toHaveBeenCalled();
+    expect(diagramService.getLocalSpec).not.toHaveBeenCalled();
+  });
+
+  it('shows safe failure reason and authorized retry action for failed diagram', async () => {
+    diagramService.getDiagramSummary.mockResolvedValue({
+      template: 'system_overview',
+      availability: 'FAILED',
+      reason: 'retryable_exhausted',
+      reference: null,
+    });
+    const onRetry = vi.fn().mockResolvedValue({});
+    const failedItem = {
+      template: 'system_overview',
+      state: 'FAILED',
+      reason: 'retryable_exhausted',
+      retry_allowed: true,
+      work_id: 'w1',
+    };
+
+    const { rerender } = render(
+      <DiagramPanel
+        versionId={versionId}
+        projectId={projectId}
+        delivery={{ diagrams: [failedItem] }}
+        onRetry={onRetry}
+        userRole="VIEWER"
+      />
+    );
+    expect(await screen.findByText(/System Overview Failed/i)).toBeInTheDocument();
+    expect(screen.getByText(/retryable exhausted/i)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Retry Generation/i })).not.toBeInTheDocument();
+
+    rerender(
+      <DiagramPanel
+        versionId={versionId}
+        projectId={projectId}
+        delivery={{ diagrams: [failedItem] }}
+        onRetry={onRetry}
+        userRole="OWNER"
+      />
+    );
+    const retryBtn = await screen.findByRole('button', { name: /Retry Generation/i });
+    fireEvent.click(retryBtn);
+    expect(onRetry).toHaveBeenCalledWith(failedItem);
   });
 });

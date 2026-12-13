@@ -30,9 +30,14 @@ from backend.platform.diagrams.contracts import (
     LayoutSpec,
 )
 from backend.platform.diagrams.layout import (
+    LayoutGeometryFailure,
     LayoutOutcome,
     LayoutRequest,
     LayoutScene,
+    LockedFile,
+    RuntimeAssetLock,
+    RuntimeGeometry,
+    create_layout_profile,
     parse_geometry,
 )
 
@@ -188,10 +193,10 @@ def render_local_diagram(
         )
     )
     profile_name = {
-        "system_overview": "architecture_compound_v1",
-        "component_architecture": "architecture_compound_v1",
-        "dependency_map": "dependency_layered_v1",
-        "data_flow": "static_flow_v1",
+        "system_overview": "system_overview_v2",
+        "component_architecture": "component_architecture_v2",
+        "dependency_map": "dependency_map_v2",
+        "data_flow": "data_flow_v2",
     }[template.value]
     fonts = DiagramFonts()
     try:
@@ -275,6 +280,103 @@ class LocalLayoutEngine:
                 raise ValueError("diagram_runtime_unavailable")
             output.seek(0)
             data = output.read(self.limits.max_helper_output_bytes + 5)
-        return LayoutOutcome(
-            parse_geometry(data, request, self.limits), profile, "none"
+        try:
+            return LayoutOutcome(
+                parse_geometry(data, request, self.limits), profile, "none"
+            )
+        except LayoutGeometryFailure:
+            control.checkpoint()
+            if profile.id == "simple_layered_v1" or monotonic() >= deadline:
+                raise
+            fallback = create_layout_profile(
+                "simple_layered_v1",
+                _local_runtime_lock(),
+                _font_manifest_digest(),
+            )
+            fallback_geometry = self._layout_once(
+                spec_digest, fallback, scene, deadline, control
+            )
+            return LayoutOutcome(fallback_geometry, fallback, "simple_layered")
+
+    def _layout_once(
+        self,
+        spec_digest: str,
+        profile: LayoutProfile,
+        scene: LayoutScene,
+        deadline: float,
+        control: ExecutionControl,
+    ) -> RuntimeGeometry:
+        control.checkpoint()
+        node = shutil.which("node")
+        helper = Path(__file__).parent / "layout_runtime" / "local_elk_layout.mjs"
+        if node is None or not helper.is_file():
+            raise ValueError("diagram_runtime_unavailable")
+        request = LayoutRequest(
+            protocol_version=1,
+            request_id=uuid4(),
+            semantic_digest=spec_digest,
+            profile=profile,
+            **scene.model_dump(),
         )
+        payload = request.to_bytes()
+        if len(payload) > self.limits.max_helper_input_bytes:
+            raise ValueError("diagram_limit_exceeded")
+        timeout = min(self.limits.helper_wall_seconds, deadline - monotonic())
+        if timeout <= 0:
+            raise TimeoutError("diagram_timeout")
+        with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as errors:
+            try:
+                result = subprocess.run(
+                    [node, str(helper)],
+                    input=struct.pack("!I", len(payload)) + payload,
+                    stdout=output,
+                    stderr=errors,
+                    timeout=timeout,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise TimeoutError("diagram_timeout") from exc
+            control.checkpoint()
+            if result.returncode != 0:
+                raise ValueError("diagram_runtime_unavailable")
+            output.seek(0)
+            data = output.read(self.limits.max_helper_output_bytes + 5)
+        return parse_geometry(data, request, self.limits)
+
+
+def _local_runtime_lock() -> RuntimeAssetLock:
+    runtime_dir = Path(__file__).parent / "layout_runtime"
+    helper = runtime_dir / "local_elk_layout.mjs"
+    candidates = (
+        runtime_dir / "node_modules" / "elkjs" / "lib" / "elk.bundled.js",
+        Path(__file__).resolve().parents[3]
+        / "frontend"
+        / "node_modules"
+        / "elkjs"
+        / "lib"
+        / "elk.bundled.js",
+    )
+    elk = next((path for path in candidates if path.is_file()), None)
+    if not helper.is_file() or elk is None:
+        raise ValueError("diagram_runtime_unavailable")
+    return SimpleNamespace(
+        files=tuple(
+            LockedFile(
+                path=path, sha256=hashlib.sha256(source.read_bytes()).hexdigest()
+            )
+            for path, source in (
+                ("layout_runtime/local_elk_layout.mjs", helper),
+                ("elkjs/lib/elk.bundled.js", elk),
+            )
+        )
+    )
+
+
+def _font_manifest_digest() -> str:
+    from backend.platform.diagrams.fonts import DiagramFonts
+
+    fonts = DiagramFonts()
+    try:
+        return fonts.manifest_digest()
+    finally:
+        fonts.close()

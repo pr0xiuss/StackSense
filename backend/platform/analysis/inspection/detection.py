@@ -399,14 +399,30 @@ def parse_safe_compose_service_details(
     return tuple(results)
 
 
-def parse_safe_compose_app_links(content: str) -> tuple[tuple[str, str, str], ...]:
-    """Return safe (service, build_context_or_empty, depends_on_service) links."""
+def _parse_compose_app_config(
+    content: str,
+) -> tuple[tuple[tuple[str, str, str], ...], tuple[tuple[str, str], ...]]:
+    """Extract separate, literal build contexts and startup-order declarations."""
     in_services = False
     service: str | None = None
     subsection: str | None = None
     build_contexts: dict[str, str] = {}
+    ambiguous_contexts: set[str] = set()
+    seen_services: set[str] = set()
     depends_on: dict[str, set[str]] = {}
+
+    def record_context(svc: str, value: str) -> None:
+        if not re.fullmatch(r"[A-Za-z0-9._/-]{1,200}", value) or value.startswith("/"):
+            ambiguous_contexts.add(svc)
+            return
+        if svc in build_contexts:
+            ambiguous_contexts.add(svc)
+        else:
+            build_contexts[svc] = value
+
     for raw_line in content.splitlines():
+        if "\t" in raw_line:
+            return (), ()
         line = raw_line.rstrip()
         stripped = line.strip()
         if not stripped or stripped.startswith("#"):
@@ -421,6 +437,9 @@ def parse_safe_compose_app_links(content: str) -> tuple[tuple[str, str, str], ..
         svc_match = re.fullmatch(r"  ([A-Za-z0-9_.-]+):\s*(?:#.*)?", line)
         if svc_match:
             service = svc_match.group(1)
+            if service in seen_services:
+                ambiguous_contexts.add(service)
+            seen_services.add(service)
             subsection = None
             continue
         if service is None:
@@ -431,8 +450,7 @@ def parse_safe_compose_app_links(content: str) -> tuple[tuple[str, str, str], ..
             inline_val = sub_match.group(2).strip()
             if subsection == "build" and inline_val and not inline_val.startswith("#"):
                 ctx = _strip_yaml_scalar(inline_val)
-                if "${" not in ctx and len(ctx) <= 200:
-                    build_contexts[service] = ctx
+                record_context(service, ctx)
             elif subsection == "depends_on" and inline_val.startswith("["):
                 inner = inline_val.strip("[]")
                 for item in inner.split(","):
@@ -444,8 +462,7 @@ def parse_safe_compose_app_links(content: str) -> tuple[tuple[str, str, str], ..
             ctx_match = re.fullmatch(r"      context:\s*(.+?)\s*(?:#.*)?", line)
             if ctx_match:
                 ctx = _strip_yaml_scalar(ctx_match.group(1))
-                if "${" not in ctx and len(ctx) <= 200:
-                    build_contexts[service] = ctx
+                record_context(service, ctx)
         elif subsection == "depends_on":
             list_match = re.fullmatch(r"      -\s*(.+?)\s*(?:#.*)?", line)
             map_match = re.fullmatch(r"      ([A-Za-z0-9_.-]+):\s*(?:#.*)?", line)
@@ -458,10 +475,20 @@ def parse_safe_compose_app_links(content: str) -> tuple[tuple[str, str, str], ..
                 depends_on.setdefault(service, set()).add(dep_name)
     results: list[tuple[str, str, str]] = []
     for svc in sorted(depends_on):
-        ctx = build_contexts.get(svc, "")
+        ctx = "" if svc in ambiguous_contexts else build_contexts.get(svc, "")
         for dep in sorted(depends_on[svc]):
             results.append((svc, ctx, dep))
-    return tuple(results)
+    contexts = tuple(
+        (svc, ctx)
+        for svc, ctx in sorted(build_contexts.items())
+        if svc not in ambiguous_contexts
+    )
+    return tuple(results), contexts
+
+
+def parse_safe_compose_app_links(content: str) -> tuple[tuple[str, str, str], ...]:
+    """Return safe (service, build_context_or_empty, depends_on_service) links."""
+    return _parse_compose_app_config(content)[0]
 
 
 def parse_safe_prisma_datasource(content: str) -> dict[str, str | None]:
@@ -876,9 +903,14 @@ class DetectionService:
                             text_content
                         )
                         env_endpoints = parse_safe_compose_env_endpoints(text_content)
-                        app_links = parse_safe_compose_app_links(text_content)
+                        app_links, build_contexts = _parse_compose_app_config(
+                            text_content
+                        )
                         if manifest_documents is not None and (
-                            service_details or env_endpoints or app_links
+                            service_details
+                            or env_endpoints
+                            or app_links
+                            or build_contexts
                         ):
                             manifest_documents.append(
                                 _manifest_document(
@@ -890,6 +922,7 @@ class DetectionService:
                                     compose_details=service_details,
                                     compose_env_endpoints=env_endpoints,
                                     compose_app_links=app_links,
+                                    compose_build_contexts=build_contexts,
                                 )
                             )
                     except UnicodeDecodeError, ValueError, OSError:
@@ -1400,6 +1433,7 @@ def _manifest_document(
     compose_details: tuple[tuple[str, str, str | None], ...] = (),
     compose_env_endpoints: tuple[tuple[str, str, str, str], ...] = (),
     compose_app_links: tuple[tuple[str, str, str], ...] = (),
+    compose_build_contexts: tuple[tuple[str, str], ...] = (),
 ) -> SyntaxDocument:
     """Build safe dependency facts from one already-read permitted manifest."""
     dependency_records: list[tuple[str, str | None, str | None, bool, str]] = []
@@ -1411,7 +1445,10 @@ def _manifest_document(
             )
         )
     elif manifest_type == "compose_service" and (
-        compose_details or compose_env_endpoints or compose_app_links
+        compose_details
+        or compose_env_endpoints
+        or compose_app_links
+        or compose_build_contexts
     ):
         dependency_records.extend(
             (engine, meta_json, service, False, "compose_service")
@@ -1424,6 +1461,10 @@ def _manifest_document(
         dependency_records.extend(
             (dep_svc, build_ctx or None, app_svc, False, "compose_depends_on")
             for app_svc, build_ctx, dep_svc in compose_app_links
+        )
+        dependency_records.extend(
+            ("build", context, service, False, "compose_build_context")
+            for service, context in compose_build_contexts
         )
     elif manifest_type in {"compose_service", "kubernetes_workload"}:
         dependency_records.extend(
@@ -1465,7 +1506,7 @@ def _manifest_document(
         language_version=None,
         parser_adapter_id="safe-manifest",
         parser_adapter_version=(
-            "1.0.3" if manifest_type == "compose_service" else "1.0.0"
+            "1.0.4" if manifest_type == "compose_service" else "1.0.0"
         ),
         grammar_abi_version=None,
         parse_status=ParseStatus.PARSED,

@@ -153,7 +153,12 @@ class DiagramFonts:
         self._fonts.clear()
 
     def prepare(
-        self, text: str, *, bold: bool = False, max_width: int = 240000
+        self,
+        text: str,
+        *,
+        bold: bool = False,
+        max_width: int = 240000,
+        font_size: int | None = None,
     ) -> PreparedText:
         if not 1 <= max_width <= 240000:
             raise ValueError("diagram_limit_exceeded")
@@ -161,7 +166,10 @@ class DiagramFonts:
         if len(text.encode()) > 4096:
             raise ValueError("diagram_limit_exceeded")
         style: Literal["regular", "bold"] = "bold" if bold else "regular"
-        font, size = self._fonts[style], 12000 if bold else 14000
+        size = font_size if font_size is not None else (12000 if bold else 14000)
+        if not 8000 <= size <= 24000:
+            raise ValueError("diagram_limit_exceeded")
+        font = self._fonts[style]
         cmap = font.getBestCmap()
         parts: list[str] = []
         escaped = False

@@ -160,6 +160,10 @@ export default function RepositoryIntelligencePage({
                 <DiagramPanel
                   versionId={versionId}
                   projectId={projectId}
+                  delivery={deliveryHook.delivery}
+                  retrying={deliveryHook.retrying}
+                  onRetry={deliveryHook.retryWorkItem}
+                  userRole={role}
                   architectureModelUrl={`#/projects/${projectId}/repositories/${repositoryId}/analyses/${analysisId}/architecture/${versionId}`}
                   onSelectSubject={(ref) => queryHook.openEvidence({
                     entity_id: ref.id,

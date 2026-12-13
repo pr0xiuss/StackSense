@@ -2,7 +2,7 @@ import React from 'react';
 import { render, act, waitFor, fireEvent } from '@testing-library/react';
 import { describe,it,expect,vi } from 'vitest';
 import { diagramFixture } from '../diagramFixtures.js';
-import { DiagramCanvas, DiagramNode, DiagramEdge } from '../../src/components/diagrams/DiagramCanvas.jsx';
+import { DiagramCanvas, DiagramNode, DiagramEdge, DiagramGroup } from '../../src/components/diagrams/DiagramCanvas.jsx';
 const control=vi.hoisted(()=>({init:null,nodes:null,edges:null,camera:{fitView:vi.fn(),setCenter:vi.fn()}}));
 vi.mock('@xyflow/react',()=>({ReactFlowProvider:({children})=>children,ReactFlow:({onInit,nodes,edges})=>{control.init=onInit;control.nodes=nodes;control.edges=edges;return <div/>},Controls:()=>null,Handle:()=>null,Position:{Top:'top',Bottom:'bottom'},useReactFlow:()=>control.camera}));
 describe('camera initialization and selection',()=>{
@@ -20,10 +20,22 @@ describe('camera initialization and selection',()=>{
     const value=diagramFixture(),item=value.spec.nodes[0],onSelect=vi.fn(),pane=vi.fn();
     const {getByRole}=render(<div onClick={pane}><DiagramNode data={{item,box:{width:240000,height:80000},labels:[],glyphs:new Map(),onSelect}}/></div>);
     const node=getByRole('button');
+    expect(node.querySelector('.ss-diagram-icon path')).toBeTruthy();
     expect(getComputedStyle(node).pointerEvents).toBe('auto');
     fireEvent.click(node);
     expect(onSelect).toHaveBeenCalledWith(item.entity);
     expect(pane).not.toHaveBeenCalled();
+  });
+  it('exposes canonical members for a presentation group',()=>{
+    const onSelectGroup=vi.fn(),item={id:'dg:group',label:'Controllers · 2',membership_count:2};
+    const {getByRole}=render(<DiagramGroup data={{item,box:{width:240000,height:80000},labels:[],glyphs:new Map(),collapsed:false,onSelectGroup}}/>);
+    fireEvent.click(getByRole('button',{name:'Inspect 2 members in Controllers · 2'}));
+    expect(onSelectGroup).toHaveBeenCalledWith(item);
+  });
+  it('does not offer member disclosure without a canonical membership reader',()=>{
+    const item={id:'dg:group',label:'Controllers · 2',membership_count:2};
+    const {queryByRole}=render(<DiagramGroup data={{item,box:{width:240000,height:80000},labels:[],glyphs:new Map(),collapsed:false}}/>);
+    expect(queryByRole('button',{name:/Inspect 2 members/})).not.toBeInTheDocument();
   });
   it('selects the actual relationship without clearing pane selection',()=>{
     const value=diagramFixture(),item=value.spec.edges[0],route=value.layout.routes.find(row=>row.edge_id===item.id),onSelectRelationship=vi.fn(),pane=vi.fn();
