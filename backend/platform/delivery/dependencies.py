@@ -14,7 +14,11 @@ from backend.platform.analysis.application.dependencies import (
 )
 from backend.platform.config import Settings
 from backend.platform.delivery.api_contracts import ManualRetryPolicy
-from backend.platform.delivery.contracts import AttemptRetirementReader, DeliveryPolicy
+from backend.platform.delivery.contracts import (
+    AttemptRetirementReader,
+    DeliveryPolicy,
+    WorkKind,
+)
 from backend.platform.delivery.ownership import SqlAlchemyAttemptRetirementReader
 from backend.platform.delivery.queue import CeleryDeliveryPublisher
 from backend.platform.delivery.registry import WorkHandlerRegistry
@@ -53,6 +57,25 @@ def build_delivery_coordinator(
         return None
     budgets = RuntimeBudgets.model_validate_json(settings.delivery_runtime_json)
     policy = DeliveryPolicy.model_validate_json(settings.delivery_policy_json)
+    if (
+        settings.diagram_runtime_mode == "portable"
+        and settings.diagram_enabled
+        and settings.diagram_operational_approval
+        and registry is not None
+    ):
+        live_diagrams = {
+            item.slot: item
+            for item in registry.profiles
+            if item.slot.kind == WorkKind.DIAGRAM
+        }
+        if live_diagrams:
+            policy = policy.model_copy(
+                update={
+                    "profiles": tuple(
+                        live_diagrams.get(item.slot, item) for item in policy.profiles
+                    )
+                }
+            )
     fleet = FleetManifest.model_validate_json(settings.delivery_fleet_json)
     if fleet.queue != settings.analysis_queue_name:
         raise ValueError("delivery must use the existing approved shared queue")

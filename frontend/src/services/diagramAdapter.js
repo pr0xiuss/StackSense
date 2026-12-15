@@ -15,7 +15,7 @@ export function toReactFlow(spec, layout, viewState = {}) {
     if (group.rule === 'presentation_unconnected_v1') return 'unresolved-candidate-group';
     if (group.kind !== 'presentation_layer') return null;
     const role = group.label.split(' · ', 1)[0].toLowerCase();
-    return ({ endpoints: 'endpoint-group', controllers: 'controller-group', services: 'service-group', workers: 'worker-group' })[role] || 'presentation-group';
+    return ({ endpoints: 'endpoint-group', controllers: 'controller-group', services: 'service-group', workers: 'worker-group', repositories: 'repository-group', components: 'component-group', modules: 'module-group' })[role] || 'presentation-group';
   };
   const groupCategories = new Map();
   for (const node of spec.nodes) if (node.group_id) {

@@ -87,6 +87,21 @@ def _select_overview_ids(
     return tuple(sorted(selected, key=str))
 
 
+def _active_limits() -> DiagramLimits:
+    from backend.platform.config import get_settings
+    from backend.platform.diagrams.configuration import DiagramRuntimeConfig
+
+    raw = get_settings().diagram_deployment_json
+    if raw is None:
+        return DiagramLimits()
+    try:
+        return DiagramRuntimeConfig.model_validate_json(
+            raw.get_secret_value()
+        ).operational_limits
+    except ValueError:
+        return DiagramLimits()
+
+
 def _build_local_model(
     record: ArchitectureVersionResponse,
     template: DiagramTemplate,
@@ -98,29 +113,16 @@ def _build_local_model(
 ) -> BuiltDiagram:
     """Build the existing bounded C2 model without invoking a layout engine."""
     from backend.platform.diagrams.builders import build_from_source
-    from backend.platform.diagrams.model import template_rules
     from backend.platform.diagrams.query import (
         SourceBudget,
-        SourceEntity,
         canonical_read_source,
     )
     from backend.platform.diagrams.service import canonical_scope
 
     budget = SourceBudget(limits, deadline, checkpoint)
-    request = view
     with canonical_read_source(database_url, budget) as source:
-        if template == DiagramTemplate.OVERVIEW and request is None:
-            scope = canonical_scope(record)
-            kinds = set(template_rules(template).default_kinds)
-            candidates = []
-            for item in source.scan("entities", scope, budget):
-                if isinstance(item, SourceEntity) and item.kind in kinds:
-                    candidates.append((item.kind.value, item.record.id))
-            request = _overview_request(
-                limits, _select_overview_ids(candidates, limits.max_selected_ids)
-            )
         return build_from_source(
-            source, canonical_scope(record), template, budget, request=request
+            source, canonical_scope(record), template, budget, request=view
         )
 
 
@@ -131,7 +133,7 @@ def build_local_spec(
     view: DiagramViewRequest | None = None,
 ) -> DiagramSpec:
     """Return the exact-version local model without performing ELK layout."""
-    limits = DiagramLimits()
+    limits = _active_limits()
     deadline = monotonic() + limits.build_seconds
 
     def checkpoint() -> None:
@@ -147,9 +149,15 @@ def render_local_diagram(
     record: ArchitectureVersionResponse, template: DiagramTemplate, database_url: str
 ) -> tuple[DiagramSpec, LayoutSpec, bytes]:
     """Build transient spec, layout and SVG from the exact published version."""
-    from backend.platform.diagrams.export import prepare_layout, svg_bytes
+    from backend.platform.diagrams.export import prepare_diagram, svg_bytes
     from backend.platform.diagrams.fonts import DiagramFonts
-    from backend.platform.diagrams.layout import LockedFile, create_layout_profile
+    from backend.platform.diagrams.layout import (
+        TEMPLATE_LAYOUT_PROFILES,
+        LockedFile,
+        create_layout_profile,
+    )
+    from backend.platform.diagrams.query import SourceBudget, canonical_read_source
+    from backend.platform.diagrams.service import canonical_scope
 
     class Control:
         def checkpoint(self) -> None:
@@ -171,12 +179,9 @@ def render_local_diagram(
         if cached is not None:
             _CACHE.move_to_end(key)
             return cached[0], cached[1], cached[2]
-    limits = DiagramLimits()
+    limits = _active_limits()
     deadline = monotonic() + limits.build_seconds
     control = Control()
-    built = _build_local_model(
-        record, template, database_url, limits, deadline, control.checkpoint
-    )
     root = Path(__file__).parent / "layout_runtime"
     node = shutil.which("node")
     if node is None:
@@ -192,35 +197,33 @@ def render_local_diagram(
             for name, path in sorted(paths.items())
         )
     )
-    profile_name = {
-        "system_overview": "system_overview_v2",
-        "component_architecture": "component_architecture_v2",
-        "dependency_map": "dependency_map_v2",
-        "data_flow": "data_flow_v2",
-    }[template.value]
+    profile_name = TEMPLATE_LAYOUT_PROFILES[template]
     fonts = DiagramFonts()
     try:
         profile = create_layout_profile(profile_name, lock, fonts.manifest_digest())
-        layout = prepare_layout(
-            built,
-            fonts,
-            LocalLayoutEngine(limits, overview=template == DiagramTemplate.OVERVIEW),
+    finally:
+        fonts.close()
+    budget = SourceBudget(limits, deadline, control.checkpoint)
+    with canonical_read_source(database_url, budget) as source:
+        built, layout = prepare_diagram(
+            source,
+            canonical_scope(record),
+            template,
+            LocalLayoutEngine(limits),
             profile,
             limits,
             deadline,
             control,
         )
-        svg = svg_bytes(built.spec, layout, limits, control.checkpoint)
-        size = len(built.spec.to_bytes()) + len(layout.to_bytes()) + len(svg)
-        if size <= _CACHE_MAX_BYTES:
-            with _CACHE_LOCK:
-                _CACHE[key] = (built.spec, layout, svg, size)
-                _CACHE.move_to_end(key)
-                while sum(item[3] for item in _CACHE.values()) > _CACHE_MAX_BYTES:
-                    _CACHE.popitem(last=False)
-        return built.spec, layout, svg
-    finally:
-        fonts.close()
+    svg = svg_bytes(built.spec, layout, limits, control.checkpoint)
+    size = len(built.spec.to_bytes()) + len(layout.to_bytes()) + len(svg)
+    if size <= _CACHE_MAX_BYTES:
+        with _CACHE_LOCK:
+            _CACHE[key] = (built.spec, layout, svg, size)
+            _CACHE.move_to_end(key)
+            while sum(item[3] for item in _CACHE.values()) > _CACHE_MAX_BYTES:
+                _CACHE.popitem(last=False)
+    return built.spec, layout, svg
 
 
 def render_local_svg(
@@ -266,7 +269,7 @@ class LocalLayoutEngine:
         with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as errors:
             try:
                 result = subprocess.run(
-                    [node, str(helper), *(["--overview"] if self.overview else [])],
+                    [node, str(helper)],
                     input=struct.pack("!I", len(payload)) + payload,
                     stdout=output,
                     stderr=errors,

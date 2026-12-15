@@ -1051,3 +1051,68 @@ def test_duplicate_source_names_are_qualified_without_dropping_entities():
         "api/main.py",
         "worker/main.py",
     }
+
+
+def test_component_architecture_groups_roles_without_ghosts_or_singletons():
+    app = entity(801, K.APPLICATION)
+    ctrl = entity(802, K.CONTROLLER)
+    ep1 = entity(803, K.ENDPOINT)
+    ep2 = entity(804, K.ENDPOINT)
+    svc1 = entity(805, K.SERVICE)
+    svc2 = entity(806, K.SERVICE)
+    repo1 = entity(807, K.DATA_REPOSITORY)
+    repo2 = entity(808, K.DATA_REPOSITORY)
+    worker = entity(809, K.WORKER)  # single worker: must not become a 1-member group
+    db = entity(810, K.DATABASE)
+    source = data(
+        (app, ctrl, ep1, ep2, svc1, svc2, repo1, repo2, worker, db),
+        (
+            relation(1, app, ctrl, R.CONTAINS),
+            relation(2, ctrl, ep1, R.CONTAINS),
+            relation(3, ctrl, ep2, R.CONTAINS),
+            relation(4, app, svc1, R.CONTAINS),
+            relation(5, app, svc2, R.CONTAINS),
+            relation(6, app, repo1, R.CONTAINS),
+            relation(7, app, repo2, R.CONTAINS),
+            relation(8, app, worker, R.CONTAINS),
+            relation(9, app, svc1, R.DEPENDS_ON),
+            relation(10, ep1, ctrl, R.ROUTES_TO),
+            relation(11, ep2, ctrl, R.ROUTES_TO),
+            relation(12, ctrl, svc1, R.CALLS),
+            relation(13, svc1, repo1, R.DEPENDS_ON),
+            relation(14, svc2, repo2, R.DEPENDS_ON),
+            relation(15, repo1, db, R.PERSISTS_TO),
+        ),
+    )
+    result = build(source, T.COMPONENT)
+    group_labels = {g.label for g in result.spec.groups}
+    assert {
+        app.name,
+        "Endpoints · 2",
+        "Services · 2",
+        "Repositories · 2",
+    } <= group_labels
+    # Controller has 0 ungrouped visible children (endpoints moved to Endpoints · 2),
+    # so it must not render as an empty canonical_container ghost box.
+    assert ctrl.name not in group_labels
+    # Single-member roles stay as individual nodes, not 1-member presentation groups.
+    assert "Workers · 1" not in group_labels
+    assert "Controllers · 1" not in group_labels
+    assert {worker.record.id, ctrl.record.id, db.record.id} <= {
+        n.entity.id for n in result.spec.nodes
+    }
+    # Redundant app -> owned role group edge (relation 9) is suppressed in presentation,
+    # while canonical catalog and hidden_relationships retain it.
+    assert not any(
+        e.source_visual_id == app.record.id
+        or (
+            e.source_visual_id
+            == next(g.id for g in result.spec.groups if g.label == app.name)
+            and e.target_visual_id
+            == next(g.id for g in result.spec.groups if g.label == "Services · 2")
+        )
+        for e in result.presentation.edges
+    )
+    assert relation(9, app, svc1, R.DEPENDS_ON).record.logical_id in {
+        ref.logical_id for ref in result.presentation.hidden_relationships
+    }

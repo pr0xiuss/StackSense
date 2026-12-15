@@ -26,7 +26,7 @@ from backend.platform.diagrams.model import digest, visual_id
 
 PRESENTATION_VERSION = "15.0.0"
 PRESENTATION_FINGERPRINT = sha256(
-    f"stacksense-diagram-presentation:{PRESENTATION_VERSION}".encode()
+    f"stacksense-diagram-presentation:{PRESENTATION_VERSION}:component-hierarchy-v1".encode()
 ).hexdigest()
 
 
@@ -63,12 +63,15 @@ def build_presentation(
     for group in spec.groups:
         if group.kind != "presentation_layer":
             continue
-        kind = group.label.split(" · ", 1)[0].lower().rstrip("s")
+        kind = group.label.split(" · ", 1)[0].lower()
         visual_kinds[group.id] = {
-            "endpoint": Kind.ENDPOINT,
-            "controller": Kind.CONTROLLER,
-            "service": Kind.SERVICE,
-            "worker": Kind.WORKER,
+            "endpoints": Kind.ENDPOINT,
+            "controllers": Kind.CONTROLLER,
+            "services": Kind.SERVICE,
+            "workers": Kind.WORKER,
+            "repositories": Kind.DATA_REPOSITORY,
+            "components": Kind.COMPONENT,
+            "modules": Kind.MODULE,
         }.get(kind, Kind.UNKNOWN)
 
     grouped: dict[
@@ -99,7 +102,10 @@ def build_presentation(
             target_is_application = member.target.logical_id in application_groups
             source_visual_group = groups_by_id.get(edge.source_visual_id)
             target_visual_group = groups_by_id.get(edge.target_visual_id)
-            if spec.template == DiagramTemplate.OVERVIEW and (
+            if spec.template in (
+                DiagramTemplate.OVERVIEW,
+                DiagramTemplate.COMPONENT,
+            ) and (
                 source_is_application
                 and (
                     target_owner == member.source.logical_id

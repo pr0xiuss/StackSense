@@ -72,6 +72,7 @@ from backend.platform.diagrams.cursors import CursorKey, CursorSigner, DiagramCu
 from backend.platform.diagrams.export import (
     LayoutEngine,
     member_payloads,
+    prepare_diagram,
     prepare_layout,
     reuse_geometry,
 )
@@ -187,7 +188,9 @@ class DiagramWorkHandler:
                 metadata_operation(deadline),
                 _local_admission("build", self.limits.max_local_builds),
                 self.repository.build_admission(
-                    context.attempt.work.scope.project_id, self.limits
+                    context.attempt.work.scope.project_id,
+                    self.limits,
+                    scope_key=context.attempt.work.work_id.bytes,
                 ),
             ):
                 staging_root = (
@@ -257,26 +260,17 @@ class DiagramWorkHandler:
             return prior
         budget = SourceBudget(self.limits, deadline, check)
         with self.source(budget) as source:
-            built = build_from_source(
+            built, layout = prepare_diagram(
                 source,
                 CanonicalDiagramScope.from_delivery(a.work.scope),
                 self.binding.slot.template,
-                budget,
-            )
-        check()
-        fonts = DiagramFonts()
-        try:
-            layout = prepare_layout(
-                built,
-                fonts,
                 self.layout,
                 self.profile,
                 self.limits,
                 deadline,
                 context.control,
             )
-        finally:
-            fonts.close()
+        check()
         payloads = member_payloads(built, layout, self.limits, check)
         members = tuple(
             MemberDescriptor.model_validate_json(
@@ -342,7 +336,13 @@ class DiagramReader:
     def read_exact(
         self, scope: VersionScope, reference: ArtifactReference
     ) -> PreparedDiagram:
-        return self.read_verified(scope, reference)[0]
+        deadline = operation_deadline(self.limits.read_seconds)
+        with (
+            _read_errors(),
+            metadata_operation(deadline),
+            _local_admission("read", self.limits.max_local_reads),
+        ):
+            return self._read_exact(scope, reference, deadline, include_svg=False)[0]
 
     def read_verified(
         self, scope: VersionScope, reference: ArtifactReference
@@ -367,9 +367,16 @@ class DiagramReader:
         scope: VersionScope,
         reference: ArtifactReference,
         deadline: float,
+        *,
+        include_svg: bool = True,
     ) -> tuple[PreparedDiagram, bytes]:
         data: dict[str, bytes] = {}
-        for member in ("spec", "layout", "members", "svg"):
+        members: tuple[Literal["spec", "layout", "members", "svg"], ...] = (
+            ("spec", "layout", "members", "svg")
+            if include_svg
+            else ("spec", "layout", "members")
+        )
+        for member in members:
             if monotonic() >= deadline:
                 raise TimeoutError("diagram_timeout")
             handle = self.store.open_exact(scope, reference, member)
@@ -379,7 +386,7 @@ class DiagramReader:
                 while True:
                     if monotonic() >= deadline:
                         raise TimeoutError("diagram_timeout")
-                    chunk = handle.read(65536)
+                    chunk = handle.read(4 * 1024 * 1024)
                     if not chunk:
                         break
                     count += len(chunk)
@@ -421,7 +428,7 @@ class DiagramReader:
             )
             authority.recheck(scope, reference)
             check()
-            return result, data["svg"]
+            return result, data.get("svg", b"")
 
     def open_exact(
         self,

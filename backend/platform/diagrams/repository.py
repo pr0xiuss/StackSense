@@ -244,11 +244,16 @@ class DiagramRepository:
 
     @contextmanager
     def build_admission(
-        self, project_id: UUID, limits: DiagramLimits
+        self,
+        project_id: UUID,
+        limits: DiagramLimits,
+        *,
+        scope_key: bytes | None = None,
     ) -> Iterator[None]:
-        """One project build across processes; no transaction held during compute."""
+        """One build per admission scope across processes."""
+        lock_subject = scope_key if scope_key is not None else project_id.bytes
         key = int.from_bytes(
-            hashlib.sha256(b"ss.diagram.admission:" + project_id.bytes).digest()[:8],
+            hashlib.sha256(b"ss.diagram.admission:" + lock_subject).digest()[:8],
             signed=True,
         )
         with self.engine.connect() as connection:

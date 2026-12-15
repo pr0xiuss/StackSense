@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { StrictMode } from 'react';
 import { renderHook, act, waitFor } from '@testing-library/react';
 import { useIntelligenceDelivery } from '../../src/hooks/useIntelligenceDelivery.js';
 import { deliveryService } from '../../src/services/deliveryService.js';
@@ -196,5 +197,53 @@ describe('useIntelligenceDelivery Hook', () => {
     );
 
     expect(result.current.delivery).toEqual(retriedSummary);
+  });
+
+  it('recovers from React StrictMode mount/abort/remount and polls RUNNING to COMPLETED', async () => {
+    let rejectFirst;
+    const firstCall = new Promise((_, reject) => {
+      rejectFirst = reject;
+    });
+    const runningSummary = {
+      diagrams: [{ work_id: 'w1', kind: 'diagram', template: 'component_architecture', state: 'RUNNING' }],
+    };
+    const completedSummary = {
+      diagrams: [{ work_id: 'w1', kind: 'diagram', template: 'component_architecture', state: 'COMPLETED' }],
+    };
+
+    deliveryService.getDelivery
+      .mockReturnValueOnce(firstCall)
+      .mockResolvedValueOnce(runningSummary)
+      .mockResolvedValueOnce(completedSummary);
+
+    const { result } = renderHook(
+      () =>
+        useIntelligenceDelivery(versionId, {
+          projectId,
+          pollIntervalMs: 1000,
+        }),
+      { wrapper: StrictMode }
+    );
+
+    // Settle the aborted first StrictMode request and second mount's resolved request
+    await act(async () => {
+      rejectFirst(Object.assign(new Error('Aborted'), { name: 'AbortError' }));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(deliveryService.getDelivery).toHaveBeenCalledTimes(2);
+    expect(result.current.delivery).toEqual(runningSummary);
+    expect(result.current.isTerminal).toBe(false);
+
+    // Advance timer to poll RUNNING -> COMPLETED
+    await act(async () => {
+      vi.advanceTimersByTime(1000);
+      await Promise.resolve();
+    });
+
+    expect(deliveryService.getDelivery).toHaveBeenCalledTimes(3);
+    expect(result.current.delivery).toEqual(completedSummary);
+    expect(result.current.isTerminal).toBe(true);
   });
 });

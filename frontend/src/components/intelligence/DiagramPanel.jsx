@@ -188,6 +188,7 @@ export function DiagramPanel({
   onSelectSubject,
   architectureModelUrl,
   delivery = null,
+  deliveryLoading = false,
   retrying = false,
   onRetry = null,
   userRole = 'VIEWER',
@@ -215,7 +216,7 @@ export function DiagramPanel({
   const activeStatus = getTemplateStatus(activeDeliveryItem, summary);
   const canRetryWork = (userRole === 'OWNER' || userRole === 'ADMIN') && Boolean(activeDeliveryItem?.retry_allowed && onRetry);
   const isPipelineManaged = Boolean(
-    activeDeliveryItem || ['WAITING', 'BUILDING', 'FAILED'].includes(summary?.availability)
+    deliveryLoading || activeDeliveryItem || ['WAITING', 'BUILDING', 'FAILED'].includes(summary?.availability)
   );
   const showLocal = !loading && error && !isPipelineManaged && (
     summary?.availability === 'NOT_SCHEDULED'
@@ -349,9 +350,11 @@ export function DiagramPanel({
                   {retrying ? 'Retrying…' : 'Retry Generation'}
                 </button>
               )}
-              <button type="button" className="btn-retry" onClick={refresh}>
-                Retry Loading
-              </button>
+              {activeStatus?.key !== 'failed' && (
+                <button type="button" className="btn-retry" onClick={refresh}>
+                  Retry Loading
+                </button>
+              )}
             </div>
           </div>
         )}

@@ -155,10 +155,10 @@ for template,builder in BUILDERS.items():
         started=time.perf_counter()
         built=builder.build(source,DiagramLimits())
         raw=built.spec.to_bytes()
-        # The compact overview, dependency, and data-flow products collapse
-        # canonical entities into presentation groups. These measurements
-        # exercise serialization and repeatability rather than an exact
-        # per-template node layout, which is covered by the builder tests.
+        # The compact overview, component, dependency, and data-flow products
+        # collapse canonical entities into presentation groups. These
+        # measurements exercise serialization and repeatability rather than an
+        # exact per-template node layout, which is covered by the builder tests.
         assert len(built.spec.nodes) <= count
         if expected is not None: assert raw==expected
         expected=raw
@@ -183,10 +183,8 @@ print(json.dumps(dict(scope=('B2 semantic builders only; '
     measured = json.loads(completed.stdout)
     assert len(measured["results"]) == 12
     node_counts = {result["nodes"] for result in measured["results"]}
-    assert len(node_counts) == 3
-    assert 0 in node_counts
-    assert 1 in node_counts
-    assert 0 < max(node_counts) < count
+    assert node_counts == {0, 1}
+    assert any(result["groups"] > 0 for result in measured["results"])
     print("M4_B2_BUILDER_MEASUREMENT " + json.dumps(measured, sort_keys=True))
 
 

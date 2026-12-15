@@ -13,7 +13,7 @@ const TERMINAL_STATES = new Set(['COMPLETED', 'FAILED', 'CANCELLED']);
 export function useIntelligenceDelivery(versionId, {
   projectId,
   enabled = true,
-  pollIntervalMs = 3000,
+  pollIntervalMs = 1500,
   initialDelivery = null,
 } = {}) {
   const [delivery, setDelivery] = useState(initialDelivery);
@@ -26,6 +26,9 @@ export function useIntelligenceDelivery(versionId, {
   const timerRef = useRef(null);
   const abortControllerRef = useRef(null);
   const isMountedRef = useRef(true);
+  const deliveryRef = useRef(initialDelivery);
+  deliveryRef.current = delivery;
+  const fetchStatusRef = useRef(null);
 
   // Helper to test if a delivery summary is terminal
   const isTerminal = useCallback((summary) => {
@@ -39,7 +42,7 @@ export function useIntelligenceDelivery(versionId, {
     if (inFlightRef.current) return;
 
     inFlightRef.current = true;
-    if (isInitial && !delivery) {
+    if (isInitial && !deliveryRef.current) {
       setLoading(true);
     }
 
@@ -56,7 +59,7 @@ export function useIntelligenceDelivery(versionId, {
         signal: controller.signal,
       });
 
-      if (!isMountedRef.current || controller.signal.aborted) return;
+      if (!isMountedRef.current || controller.signal.aborted || abortControllerRef.current !== controller) return;
 
       setDelivery(result);
       setError(null);
@@ -64,35 +67,40 @@ export function useIntelligenceDelivery(versionId, {
       // If not terminal and document is visible, schedule next poll
       if (!isTerminal(result) && !document.hidden && enabled) {
         timerRef.current = setTimeout(() => {
-          fetchStatus(false);
+          fetchStatusRef.current?.(false);
         }, pollIntervalMs);
       }
     } catch (err) {
-      if (!isMountedRef.current || controller.signal.aborted) return;
+      if (!isMountedRef.current || controller.signal.aborted || abortControllerRef.current !== controller) return;
       // Do not schedule further polls on fatal auth/conflict errors (403, 404, 409, 410)
       const status = err?.status || err?.response?.status;
       setError(err?.message || 'Failed to fetch delivery status');
       if (status !== 403 && status !== 404 && status !== 409 && status !== 410) {
         if (!document.hidden && enabled) {
           timerRef.current = setTimeout(() => {
-            fetchStatus(false);
+            fetchStatusRef.current?.(false);
           }, pollIntervalMs * 2); // Exponential backoff on transient errors
         }
       }
     } finally {
-      inFlightRef.current = false;
-      if (isMountedRef.current) {
-        setLoading(false);
+      if (abortControllerRef.current === controller) {
+        inFlightRef.current = false;
+        abortControllerRef.current = null;
+        if (isMountedRef.current) {
+          setLoading(false);
+        }
       }
     }
-  }, [enabled, versionId, projectId, pollIntervalMs, isTerminal, delivery]);
+  }, [enabled, versionId, projectId, pollIntervalMs, isTerminal]);
+
+  fetchStatusRef.current = fetchStatus;
 
   // Main lifecycle effect
   useEffect(() => {
     isMountedRef.current = true;
 
     if (enabled && versionId && projectId) {
-      fetchStatus(true);
+      fetchStatusRef.current?.(true);
     }
 
     const handleVisibilityChange = () => {
@@ -104,8 +112,8 @@ export function useIntelligenceDelivery(versionId, {
         }
       } else {
         // Tab restored: resume polling if not terminal
-        if (enabled && versionId && projectId && !isTerminal(delivery)) {
-          fetchStatus(false);
+        if (enabled && versionId && projectId && !isTerminal(deliveryRef.current)) {
+          fetchStatusRef.current?.(false);
         }
       }
     };
@@ -114,6 +122,7 @@ export function useIntelligenceDelivery(versionId, {
 
     return () => {
       isMountedRef.current = false;
+      inFlightRef.current = false;
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       if (timerRef.current) {
         clearTimeout(timerRef.current);
@@ -124,7 +133,7 @@ export function useIntelligenceDelivery(versionId, {
         abortControllerRef.current = null;
       }
     };
-  }, [versionId, projectId, enabled]);
+  }, [versionId, projectId, enabled, isTerminal]);
 
   // Trigger manual idempotent retry
   const retryWorkItem = useCallback(async (item) => {

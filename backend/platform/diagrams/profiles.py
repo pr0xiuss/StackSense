@@ -56,7 +56,7 @@ def default_runtime_budgets() -> RuntimeBudgets:
         max_items=6,
         quarantine_max_records=100,
         page_size=50,
-        per_project_running=1,
+        per_project_running=3,
     )
 
 

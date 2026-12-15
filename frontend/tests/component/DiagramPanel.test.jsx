@@ -474,6 +474,7 @@ describe('DiagramPanel Component', () => {
     expect(await screen.findByText(/System Overview Failed/i)).toBeInTheDocument();
     expect(screen.getByText(/retryable exhausted/i)).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /Retry Generation/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Retry Loading/i })).not.toBeInTheDocument();
 
     rerender(
       <DiagramPanel
@@ -487,5 +488,26 @@ describe('DiagramPanel Component', () => {
     const retryBtn = await screen.findByRole('button', { name: /Retry Generation/i });
     fireEvent.click(retryBtn);
     expect(onRetry).toHaveBeenCalledWith(failedItem);
+  });
+
+  it('does not mount LocalDiagram while delivery status is still loading', async () => {
+    diagramService.getDiagramSummary.mockResolvedValue({
+      template: 'system_overview',
+      availability: 'NOT_SCHEDULED',
+      reference: null,
+    });
+
+    render(
+      <DiagramPanel
+        versionId={versionId}
+        projectId={projectId}
+        delivery={null}
+        deliveryLoading={true}
+      />
+    );
+
+    expect(await screen.findByText(/Diagram not scheduled/i)).toBeInTheDocument();
+    expect(screen.queryByText(/Generating diagram\.\.\./i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Local interactive diagram/i)).not.toBeInTheDocument();
   });
 });

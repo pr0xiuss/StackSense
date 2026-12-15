@@ -451,6 +451,15 @@ def test_project_admission_is_exclusive_and_releases_after_failure(diagram_db):
             pass
     with repo.build_admission(project, DiagramLimits()):
         pass
+    work_a, work_b = uuid4().bytes, uuid4().bytes
+    with repo.build_admission(project, DiagramLimits(), scope_key=work_a):
+        with (
+            pytest.raises(ValueError, match="diagram_store_unavailable"),
+            repo.build_admission(project, DiagramLimits(), scope_key=work_a),
+        ):
+            pytest.fail("same work admitted concurrently")
+        with repo.build_admission(project, DiagramLimits(), scope_key=work_b):
+            pass
 
 
 def test_same_attempt_reservation_is_unique_across_connections(diagram_db):

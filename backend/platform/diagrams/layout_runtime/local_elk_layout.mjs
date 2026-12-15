@@ -135,7 +135,7 @@ async function layout(r) {
     component_architecture_v2: {algorithm:'layered',direction:'DOWN',nodeSpacing:'64',layerSpacing:'86',placement:'BRANDES_KOEPF'},
     dependency_map_v2: {algorithm:'stress',direction:null,nodeSpacing:'90',layerSpacing:'300',placement:null},
     data_flow_v2: {algorithm:'layered',direction:'RIGHT',nodeSpacing:'70',layerSpacing:'135',placement:'NETWORK_SIMPLEX'},
-  }[r.profile.id] || {algorithm:'layered',direction:['dependency_layered_v1','static_flow_v1'].includes(r.profile.id) ? 'RIGHT' : 'DOWN',nodeSpacing:'40',layerSpacing:'60',placement:'NETWORK_SIMPLEX'};
+  }[r.profile.id] || {algorithm:'layered',direction:'DOWN',nodeSpacing:'40',layerSpacing:'60',placement:'NETWORK_SIMPLEX'};
   const options = {
     'elk.algorithm':template.algorithm, ...(template.direction ? {'elk.direction':template.direction} : {}), 'elk.randomSeed':'42',
     'elk.edgeRouting': simple ? 'POLYLINE':'ORTHOGONAL',
@@ -148,14 +148,6 @@ async function layout(r) {
     // Normalize their routes/labels to root coordinates before shelf packing.
     'elk.json.edgeCoords':'ROOT',
   };
-  // A bounded number of nodes per layer keeps an overview's unrelated
-  // services from becoming a single unmanageably wide row. This affects
-  // layout only: it adds neither nodes nor relationships.
-  if (process.argv[2] === '--overview') {
-    options['elk.layered.layering.strategy'] = 'COFFMAN_GRAHAM';
-    options['elk.layered.layering.coffmanGraham.layerBound'] = '2';
-    options['elk.aspectRatio'] = '1.2';
-  }
   const children = new Map(r.nodes.map(n=>[n.id, []]));
   const roots = [];
   for (const n of [...r.nodes].sort((a,b)=>cmp(a.id,b.id))) {

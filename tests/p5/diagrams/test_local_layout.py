@@ -223,3 +223,74 @@ def test_spec_only_does_not_invoke_layout_and_forwards_the_view(monkeypatch):
         == value.spec
     )
     assert captured[0][-1] == view
+
+
+@pytest.mark.parametrize("template", list(DiagramTemplate))
+def test_preview_and_authoritative_pipeline_produce_identical_geometry(
+    monkeypatch, template
+):
+    from contextlib import contextmanager
+
+    from backend.platform.diagrams.export import prepare_diagram
+    from backend.platform.diagrams.layout import (
+        TEMPLATE_LAYOUT_PROFILES,
+        create_layout_profile,
+    )
+
+    class _DatasetSource:
+        def __init__(self, dataset):
+            self._dataset = dataset
+
+        def header(self, _scope, _budget):
+            return self._dataset.completeness
+
+        def scan(self, collection, _scope, _budget):
+            return iter(getattr(self._dataset, collection))
+
+    from backend.platform.diagrams.service import canonical_scope
+
+    record = record_for(prepared(template))
+    limits = local_layout._active_limits()
+    scope = canonical_scope(record)
+    source_data = monorepo().model_copy(update={"scope": scope})
+    adapter = _DatasetSource(source_data)
+
+    @contextmanager
+    def fake_source(_database_url, _budget):
+        yield adapter
+
+    monkeypatch.setattr(
+        "backend.platform.diagrams.query.canonical_read_source", fake_source
+    )
+    preview_spec, preview_layout, preview_svg = local_layout.render_local_diagram(
+        record, template, "memory://test"
+    )
+    fonts = DiagramFonts()
+    try:
+        profile = create_layout_profile(
+            TEMPLATE_LAYOUT_PROFILES[template],
+            local_layout._local_runtime_lock(),
+            fonts.manifest_digest(),
+        )
+    finally:
+        fonts.close()
+    built, prod_layout = prepare_diagram(
+        adapter,
+        source_data.scope,
+        template,
+        LocalLayoutEngine(limits),
+        profile,
+        limits,
+        monotonic() + 30,
+        Control(),
+    )
+    assert preview_spec == built.spec
+    assert preview_layout.presentation == prod_layout.presentation
+    assert preview_layout.nodes == prod_layout.nodes
+    assert preview_layout.groups == prod_layout.groups
+    assert preview_layout.routes == prod_layout.routes
+    assert preview_layout.bounds == prod_layout.bounds
+    assert [
+        (lbl.owner_id, lbl.box, lbl.display_text) for lbl in preview_layout.labels
+    ] == [(lbl.owner_id, lbl.box, lbl.display_text) for lbl in prod_layout.labels]
+    assert preview_svg == svg_bytes(built.spec, prod_layout, limits)

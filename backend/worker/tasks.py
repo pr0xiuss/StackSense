@@ -245,6 +245,28 @@ def execute_analysis_task(
             session.commit()
             completed_job = job_repo.get_by_id(job_uuid)
             release_attempt = bool(completed_job and completed_job.is_terminal)
+            if (
+                completed_job is not None
+                and completed_job.status == JobStatus.COMPLETED
+                and settings.delivery_dispatch_enabled
+            ):
+                try:
+                    from backend.platform.delivery_composition import (
+                        get_output_delivery_coordinator,
+                    )
+                    from backend.worker.delivery_tasks import reconcile_delivery
+
+                    coord = get_output_delivery_coordinator()
+                    if coord is not None and coord.dispatch_enabled:
+                        coord.discover()
+                        coord.dispatch()
+                    else:
+                        reconcile_delivery.delay()
+                except Exception:  # noqa: BLE001
+                    logger.warning(
+                        "delivery_reconcile_trigger_failed",
+                        extra={"analysis_id": analysis_id},
+                    )
     except OperationalError as exc:
         # Make the next Celery delivery acquirable when the previous worker had
         # already committed RUNNING before the transient database failure.

@@ -161,3 +161,68 @@ def test_mixed_status_presentation_summary_round_trips_in_c2_order():
     decoded = PresentationEdge.from_bytes(edge.to_bytes(), max_bytes=4096)
 
     assert decoded.statuses == edge.statuses
+
+
+def test_portable_delivery_coordinator_syncs_diagram_policy_and_sibling_concurrency():
+    from backend.platform.config import Settings
+    from backend.platform.delivery.contracts import (
+        HandlerProfile,
+        ProducerProfile,
+        WorkKind,
+        WorkSlot,
+    )
+    from backend.platform.delivery.dependencies import build_delivery_coordinator
+    from backend.platform.delivery.registry import (
+        HandlerRegistration,
+        WorkHandlerRegistry,
+    )
+    from backend.platform.delivery.service import FleetManifest
+
+    budgets = runtime_profiles.default_runtime_budgets()
+    assert budgets.per_project_running == 3
+
+    stale_env = runtime_profiles.generate_profile_env(
+        "local_dev", cursor_secret="a" * 64
+    )
+    live_fp = "f" * 64
+    live_regs = tuple(
+        HandlerRegistration(
+            binding=HandlerProfile(
+                slot=WorkSlot(kind=WorkKind.DIAGRAM, template=t),
+                profile=ProducerProfile(
+                    producer_id="stacksense.diagrams",
+                    producer_version="1.0.0",
+                    generator_version="1.0.0",
+                    output_schema_version="1.0.0",
+                    configuration_fingerprint=live_fp,
+                ),
+            ),
+            publication_factory=lambda *args, **kwargs: None,
+            handler=SimpleNamespace(execute=lambda _ctx: None),
+        )
+        for t in DiagramTemplate
+    )
+    registry = WorkHandlerRegistry(live_regs)
+    base_settings = Settings()
+    settings = Settings(
+        diagram_runtime_mode="portable",
+        diagram_enabled=True,
+        diagram_operational_approval=True,
+        delivery_dispatch_enabled=True,
+        delivery_runtime_json=budgets.model_dump_json(),
+        delivery_policy_json=stale_env["DELIVERY_POLICY_JSON"],
+        delivery_fleet_json=FleetManifest(
+            queue=base_settings.analysis_queue_name,
+            deployment_epoch="epoch-1",
+            workers=("w1",),
+            admission_approved=True,
+        ).model_dump_json(),
+    )
+    coord = build_delivery_coordinator(
+        SimpleNamespace(), settings, SimpleNamespace(), registry=registry
+    )
+    assert coord is not None
+    for profile in coord.policy.profiles:
+        if profile.slot.kind == WorkKind.DIAGRAM:
+            assert profile.profile.configuration_fingerprint == live_fp
+            assert coord.registry.resolve(profile) is not None

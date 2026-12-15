@@ -528,7 +528,16 @@ class _Build:
                     if self.template == Template.DEPENDENCY
                     else self.entities.keys()
                 ),
-                key=lambda k: self.entities[k].record.logical_id.encode(),
+                key=(
+                    (
+                        lambda k: (
+                            1 if self.entities[k].kind in DETAIL else 0,
+                            self.entities[k].record.logical_id.encode(),
+                        )
+                    )
+                    if self.template == Template.COMPONENT
+                    else (lambda k: self.entities[k].record.logical_id.encode())
+                ),
             )
             if depth < r.depth:
                 queue.extend(
@@ -558,6 +567,32 @@ class _Build:
             for key in sorted(linked - selected, key=lambda k: _key(self.entities[k])):
                 if len(selected) < self.limits.max_nodes:
                     selected.add(key)
+        if self.template == Template.COMPONENT and not self.required and r.depth >= 2:
+            component_apps = {
+                key for key in selected if self.entities[key].kind in APPS
+            }
+            component_roles = sorted(
+                (
+                    key
+                    for key in self.eligible
+                    if self.entities[key].kind
+                    in (
+                        Kind.ENDPOINT,
+                        Kind.CONTROLLER,
+                        Kind.SERVICE,
+                        Kind.WORKER,
+                        Kind.DATA_REPOSITORY,
+                    )
+                    and self.owners[key] in component_apps
+                ),
+                key=lambda k: _key(self.entities[k]),
+            )
+            for key in component_roles:
+                if key not in selected:
+                    if len(selected) < self.limits.max_nodes:
+                        selected.add(key)
+                    else:
+                        self.omit(self.entities[key].record, "scene_budget")
         if self.template == Template.OVERVIEW:
             # Application fan-out is bounded during traversal. Always retain
             # directly owned services and workers for the high-level summary,
@@ -957,9 +992,8 @@ class _Build:
                 if key in self.cyclic:
                     continue
                 if (
-                    self.template != Template.COMPONENT
-                    and self.entities[key].kind not in APPS
-                ):
+                    self.template != Template.COMPONENT or not self.required
+                ) and self.entities[key].kind not in APPS:
                     continue
                 if not self.children[key]:
                     continue
@@ -1071,6 +1105,9 @@ class _Build:
             Kind.CONTROLLER: "Controllers",
             Kind.SERVICE: "Services",
             Kind.WORKER: "Workers",
+            Kind.DATA_REPOSITORY: "Repositories",
+            Kind.COMPONENT: "Components",
+            Kind.MODULE: "Modules",
         }
         exposed_orphan_owners: dict[str, str] = {}
         if self.template == Template.OVERVIEW:
@@ -1099,14 +1136,26 @@ class _Build:
             kind = self.entities[key].kind
             owner = self.owners[key]
             grouped_kinds = {
-                Template.OVERVIEW: set(role_labels),
-                Template.COMPONENT: {Kind.ENDPOINT},
+                Template.OVERVIEW: {
+                    Kind.ENDPOINT,
+                    Kind.CONTROLLER,
+                    Kind.SERVICE,
+                    Kind.WORKER,
+                },
+                Template.COMPONENT: (
+                    set(role_labels) if not self.required else {Kind.ENDPOINT}
+                ),
                 Template.DEPENDENCY: {
                     Kind.ENDPOINT,
                     Kind.SERVICE,
                     Kind.WORKER,
                 },
-                Template.DATA_FLOW: set(role_labels),
+                Template.DATA_FLOW: {
+                    Kind.ENDPOINT,
+                    Kind.CONTROLLER,
+                    Kind.SERVICE,
+                    Kind.WORKER,
+                },
             }[self.template]
             if kind in grouped_kinds and owner is not None:
                 presentation[(owner, kind)].append(key)
@@ -1114,6 +1163,8 @@ class _Build:
             presentation.items(),
             key=lambda item: (item[0][0].encode(), item[0][1].value),
         ):
+            if self.template == Template.COMPONENT and len(role_member_keys) <= 1:
+                continue
             if (
                 len(groups) >= self.limits.max_groups
                 or sum(len(group.members) for group in memberships)

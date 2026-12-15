@@ -17,12 +17,13 @@ from dataclasses import dataclass
 from decimal import ROUND_HALF_EVEN, Decimal
 from pathlib import Path
 from time import monotonic
+from types import MappingProxyType
 from typing import IO, Any, Literal, Protocol, Self, cast
 from uuid import UUID, uuid4
 
 from pydantic import model_validator
 
-from backend.platform.delivery.contracts import ExecutionControl
+from backend.platform.delivery.contracts import DiagramTemplate, ExecutionControl
 from backend.platform.diagrams.configuration import DiagramLimits
 from backend.platform.diagrams.contracts import (
     Box,
@@ -220,6 +221,16 @@ def verify_installation() -> RuntimeLock:
     if actual != paths:
         raise ValueError("diagram_runtime_unavailable")
     return lock
+
+
+TEMPLATE_LAYOUT_PROFILES = MappingProxyType(
+    {
+        DiagramTemplate.OVERVIEW: "system_overview_v2",
+        DiagramTemplate.COMPONENT: "component_architecture_v2",
+        DiagramTemplate.DEPENDENCY: "dependency_map_v2",
+        DiagramTemplate.DATA_FLOW: "data_flow_v2",
+    }
+)
 
 
 def layout_profile_options(profile_id: str) -> dict[str, str | int | None]:

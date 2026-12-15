@@ -17,7 +17,7 @@ from typing import cast as type_cast
 from uuid import UUID, uuid4
 
 from pydantic import Field, TypeAdapter, model_validator
-from sqlalchemy import cast, event, func, or_, select, update
+from sqlalchemy import cast, delete, event, func, or_, select, update
 from sqlalchemy.dialects.postgresql import JSONB, insert
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
@@ -231,6 +231,15 @@ class DeliveryCoordinator:
             profiles.append(("task_registration", True))
             if reconciliation:
                 profiles.append(("reconciliation_scheduling", True))
+            active_profiles = {profile for profile, _ in profiles} | {
+                "reconciliation_scheduling"
+            }
+            session.execute(
+                delete(Capability).where(
+                    Capability.worker_id == worker_id,
+                    Capability.profile.notin_(active_profiles),
+                )
+            )
             for profile, ready in profiles:
                 session.execute(
                     insert(Capability)

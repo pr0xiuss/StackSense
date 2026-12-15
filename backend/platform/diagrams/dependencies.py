@@ -40,6 +40,7 @@ from backend.platform.diagrams.configuration import DiagramLimits, DiagramRuntim
 from backend.platform.diagrams.contracts import PreparedDiagram
 from backend.platform.diagrams.fonts import DiagramFonts
 from backend.platform.diagrams.layout import (
+    TEMPLATE_LAYOUT_PROFILES,
     ElkLayoutEngine,
     LockedFile,
     RuntimeAssetLock,
@@ -208,12 +209,7 @@ def configured_diagram_registrations() -> tuple[HandlerRegistration, ...]:
                 configuration_fingerprint=fingerprint,
             ),
         )
-        name = {
-            DiagramTemplate.OVERVIEW: "system_overview_v2",
-            DiagramTemplate.COMPONENT: "component_architecture_v2",
-            DiagramTemplate.DEPENDENCY: "dependency_map_v2",
-            DiagramTemplate.DATA_FLOW: "data_flow_v2",
-        }[template]
+        name = TEMPLATE_LAYOUT_PROFILES[template]
         layout_engine: ElkLayoutEngine | LocalLayoutEngine = (
             LocalLayoutEngine(limits)
             if portable

@@ -161,6 +161,7 @@ export default function RepositoryIntelligencePage({
                   versionId={versionId}
                   projectId={projectId}
                   delivery={deliveryHook.delivery}
+                  deliveryLoading={deliveryHook.loading}
                   retrying={deliveryHook.retrying}
                   onRetry={deliveryHook.retryWorkItem}
                   userRole={role}

@@ -7,14 +7,16 @@ from html import escape
 from time import monotonic
 from typing import Protocol
 
-from backend.platform.delivery.contracts import ExecutionControl
-from backend.platform.diagrams.builders import BuiltDiagram
+from backend.platform.delivery.contracts import DiagramTemplate, ExecutionControl
+from backend.platform.diagrams.builders import BuiltDiagram, build_from_source
 from backend.platform.diagrams.configuration import DiagramLimits
 from backend.platform.diagrams.contracts import (
     Box,
+    CanonicalDiagramScope,
     DiagramGroup,
     DiagramNode,
     DiagramSpec,
+    DiagramViewRequest,
     Glyph,
     GlyphPlacement,
     LabelGeometry,
@@ -32,6 +34,7 @@ from backend.platform.diagrams.layout import (
     RuntimeNode,
 )
 from backend.platform.diagrams.model import canonical_bytes, digest, visual_id
+from backend.platform.diagrams.query import DiagramSourceAdapter, SourceBudget
 from backend.platform.diagrams.validation import DiagramValidator
 
 
@@ -145,6 +148,37 @@ def reuse_geometry(
     result = LayoutSpec.model_validate_json(canonical_bytes(payload))
     DiagramValidator(limits).layout(spec, result)
     return result
+
+
+def prepare_diagram(
+    source: DiagramSourceAdapter,
+    scope: CanonicalDiagramScope,
+    template: DiagramTemplate,
+    layout_engine: LayoutEngine,
+    profile: LayoutProfile,
+    limits: DiagramLimits,
+    deadline: float,
+    control: ExecutionControl,
+    request: DiagramViewRequest | None = None,
+) -> tuple[BuiltDiagram, LayoutSpec]:
+    """Authoritative shared pipeline for both preview and M1 diagram publication."""
+    budget = SourceBudget(limits, deadline, control.checkpoint)
+    built = build_from_source(source, scope, template, budget, request=request)
+    control.checkpoint()
+    fonts = DiagramFonts()
+    try:
+        layout = prepare_layout(
+            built,
+            fonts,
+            layout_engine,
+            profile,
+            limits,
+            deadline,
+            control,
+        )
+    finally:
+        fonts.close()
+    return built, layout
 
 
 def prepare_layout(
