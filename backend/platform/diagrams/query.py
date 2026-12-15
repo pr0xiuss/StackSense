@@ -7,6 +7,7 @@ adapter has no dependency on graph/search availability or M1 persistence.
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
+from collections.abc import Collection as AbstractCollection
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from math import ceil
@@ -131,14 +132,6 @@ def canonical_read_source(
         executemany: Any,
     ) -> None:
         budget.check()
-        millis = max(1, int((budget.deadline - monotonic()) * 1000))
-        cursor.execute(
-            "SET LOCAL statement_timeout = "
-            f"{min(millis, budget.limits.statement_seconds * 1000)}"
-        )
-        cursor.execute(
-            f"SET LOCAL lock_timeout = {min(millis, budget.limits.lock_seconds * 1000)}"
-        )
 
     def watchdog() -> None:
         if done.wait(max(0, budget.deadline - monotonic())):
@@ -154,6 +147,21 @@ def canonical_read_source(
 
     thread = Thread(target=watchdog, name="diagram-read-deadline")
     session = Session(engine)
+
+    @event.listens_for(session, "after_begin")
+    def bounded_transaction(
+        _session: Session, _transaction: Any, connection: Any
+    ) -> None:
+        budget.check()
+        millis = max(1, int((budget.deadline - monotonic()) * 1000))
+        connection.exec_driver_sql(
+            "SET LOCAL statement_timeout = "
+            f"{min(millis, budget.limits.statement_seconds * 1000)}"
+        )
+        connection.exec_driver_sql(
+            f"SET LOCAL lock_timeout = {min(millis, budget.limits.lock_seconds * 1000)}"
+        )
+
     thread.start()
     try:
         try:
@@ -353,6 +361,102 @@ class DiagramSourceAdapter:
             raise ValueError("diagram_limit_exceeded")
         return CompletenessSnapshot.model_validate(version.completeness)
 
+    _CAPS: dict[Collection, int] = {
+        "entities": 25000,
+        "relationships": 50000,
+        "evidence": 75000,
+        "unresolved": 10000,
+        "conflicts": 5000,
+    }
+    _EXPECTED: dict[Collection, type[Any]] = {
+        "entities": ArchitectureEntityResponse,
+        "relationships": ArchitectureRelationshipResponse,
+        "evidence": ArchitectureEvidenceResponse,
+        "unresolved": ArchitectureUnresolvedResponse,
+        "conflicts": ArchitectureConflictResponse,
+    }
+
+    def _supports_bulk_reads(self) -> bool:
+        return getattr(self._service, "_supports_bulk_diagram_reads", False) is True
+
+    @staticmethod
+    def _record_validated_item(
+        item: Any,
+        collection: Collection,
+        budget: SourceBudget,
+        seen_ids: set[object],
+        seen_logical: set[str],
+        retained_identity_bytes: int,
+    ) -> tuple[SourceRecord, int]:
+        if not isinstance(item, DiagramSourceAdapter._EXPECTED[collection]):
+            raise ValueError("diagram_integrity_error")
+        budget.record(len(item.model_dump_json().encode("utf-8")))
+        if item.id in seen_ids or item.logical_id in seen_logical:
+            raise ValueError("diagram_integrity_error")
+        seen_ids.add(item.id)
+        seen_logical.add(item.logical_id)
+        retained_identity_bytes += 16 + len(item.logical_id.encode("utf-8"))
+        if (
+            len(seen_ids) > budget.limits.max_retained_records
+            or retained_identity_bytes > budget.limits.max_retained_bytes
+        ):
+            raise ValueError("diagram_limit_exceeded")
+        return _project(item), retained_identity_bytes
+
+    def scan_referenced_evidence(
+        self,
+        scope: CanonicalDiagramScope,
+        logical_ids: AbstractCollection[str],
+        budget: SourceBudget,
+    ) -> tuple[int, tuple[EvidenceProvenance, ...]]:
+        """Read referenced evidence while preserving canonical total checks."""
+        if not self._supports_bulk_reads():
+            keys = set(logical_ids)
+            total = 0
+            matched: list[EvidenceProvenance] = []
+            for row in self.scan("evidence", scope, budget):
+                total += 1
+                if not isinstance(row, EvidenceProvenance):
+                    raise ValueError("diagram_integrity_error")
+                if row.record.logical_id in keys:
+                    matched.append(row)
+            return total, tuple(matched)
+        budget.begin_scan(scope.architecture_version_id, "evidence")
+        self.header(scope, budget)
+        budget.call()
+        page: ArchitectureCollectionResponse = (
+            self._service.list_evidence_by_logical_ids(
+                scope.architecture_version_id,
+                scope.project_id,
+                tuple(sorted(set(logical_ids))),
+            )
+        )
+        budget.check()
+        if (
+            type(page.total) is not int
+            or not 0 <= page.total <= self._CAPS["evidence"]
+            or len(page.items) > page.total
+        ):
+            raise ValueError("diagram_integrity_error")
+        seen_ids: set[object] = set()
+        seen_logical: set[str] = set()
+        retained_identity_bytes = 0
+        evidence: list[EvidenceProvenance] = []
+        for item in page.items:
+            projected, retained_identity_bytes = self._record_validated_item(
+                item,
+                "evidence",
+                budget,
+                seen_ids,
+                seen_logical,
+                retained_identity_bytes,
+            )
+            if not isinstance(projected, EvidenceProvenance):
+                raise ValueError("diagram_integrity_error")
+            evidence.append(projected)
+        self.header(scope, budget)
+        return page.total, tuple(evidence)
+
     def scan(
         self,
         collection: Collection,
@@ -373,29 +477,48 @@ class DiagramSourceAdapter:
             "unresolved": self._service.list_unresolved,
             "conflicts": self._service.list_conflicts,
         }
-        expected = {
-            "entities": ArchitectureEntityResponse,
-            "relationships": ArchitectureRelationshipResponse,
-            "evidence": ArchitectureEvidenceResponse,
-            "unresolved": ArchitectureUnresolvedResponse,
-            "conflicts": ArchitectureConflictResponse,
+        bulk_methods: dict[
+            Collection, Callable[..., ArchitectureCollectionResponse]
+        ] = {
+            "entities": self._service.list_all_entities,
+            "relationships": self._service.list_all_relationships,
+            "unresolved": self._service.list_all_unresolved,
+            "conflicts": self._service.list_all_conflicts,
         }
-        caps = dict(
-            entities=25000,
-            relationships=50000,
-            evidence=75000,
-            unresolved=10000,
-            conflicts=5000,
-        )
         if collection not in methods:
             raise ValueError("diagram_input_invalid")
-        offset, total = 0, None
         seen_ids: set[object] = set()
         seen_logical: set[str] = set()
         retained_identity_bytes = 0
+        if self._supports_bulk_reads() and collection in bulk_methods:
+            budget.call()
+            page: ArchitectureCollectionResponse = bulk_methods[collection](
+                scope.architecture_version_id,
+                scope.project_id,
+            )
+            budget.check()
+            if (
+                type(page.total) is not int
+                or not 0 <= page.total <= self._CAPS[collection]
+                or len(page.items) != page.total
+            ):
+                raise ValueError("diagram_integrity_error")
+            for item in page.items:
+                projected, retained_identity_bytes = self._record_validated_item(
+                    item,
+                    collection,
+                    budget,
+                    seen_ids,
+                    seen_logical,
+                    retained_identity_bytes,
+                )
+                yield projected
+            self.header(scope, budget)
+            return
+        offset, total = 0, None
         while True:
             budget.call()
-            page: ArchitectureCollectionResponse = methods[collection](
+            page = methods[collection](
                 scope.architecture_version_id,
                 scope.project_id,
                 limit=budget.limits.source_page_size,
@@ -404,7 +527,7 @@ class DiagramSourceAdapter:
             budget.check()
             if (
                 type(page.total) is not int
-                or not 0 <= page.total <= caps[collection]
+                or not 0 <= page.total <= self._CAPS[collection]
                 or page.offset != offset
                 or page.limit != budget.limits.source_page_size
                 or (total is not None and total != page.total)
@@ -413,20 +536,15 @@ class DiagramSourceAdapter:
                 raise ValueError("diagram_integrity_error")
             total = page.total
             for item in page.items:
-                if not isinstance(item, expected[collection]):
-                    raise ValueError("diagram_integrity_error")
-                budget.record(len(item.model_dump_json().encode("utf-8")))
-                if item.id in seen_ids or item.logical_id in seen_logical:
-                    raise ValueError("diagram_integrity_error")
-                seen_ids.add(item.id)
-                seen_logical.add(item.logical_id)
-                retained_identity_bytes += 16 + len(item.logical_id.encode("utf-8"))
-                if (
-                    len(seen_ids) > budget.limits.max_retained_records
-                    or retained_identity_bytes > budget.limits.max_retained_bytes
-                ):
-                    raise ValueError("diagram_limit_exceeded")
-                yield _project(item)
+                projected, retained_identity_bytes = self._record_validated_item(
+                    item,
+                    collection,
+                    budget,
+                    seen_ids,
+                    seen_logical,
+                    retained_identity_bytes,
+                )
+                yield projected
             offset += len(page.items)
             if offset == total:
                 break

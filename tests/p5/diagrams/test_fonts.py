@@ -1,11 +1,12 @@
 """Actual approved font bytes/toolchain; not ELK or physical-store proof."""
 
 import hashlib
+from decimal import ROUND_HALF_EVEN, Decimal
 from importlib.metadata import version
 
 import pytest
 
-from backend.platform.diagrams.fonts import ASSETS, DiagramFonts
+from backend.platform.diagrams.fonts import ASSETS, DiagramFonts, _scaled
 from backend.platform.diagrams.model import canonical_bytes
 
 
@@ -80,3 +81,48 @@ def test_long_and_invalid_labels(fonts):
         fonts.prepare("\ud800")
     with pytest.raises(ValueError):
         fonts.prepare("x" * 4097)
+
+
+def test_scaled_matches_decimal_round_half_even_exhaustively():
+    for units in (2048, 1000, 2049):
+        for size in (8000, 10000, 12000, 14000, 18000, 24000):
+            for value in range(-512, 513):
+                expected = int(
+                    (Decimal(str(value)) * size / units).quantize(
+                        Decimal(1), rounding=ROUND_HALF_EVEN
+                    )
+                )
+                assert _scaled(value, size, units) == expected
+    # Exact half-ties for even and odd quotients with units=2048, size=1024
+    assert _scaled(1, 1024, 2048) == 0
+    assert _scaled(3, 1024, 2048) == 2
+    assert _scaled(-1, 1024, 2048) == 0
+    assert _scaled(-3, 1024, 2048) == -2
+
+
+def test_font_bundle_wrapping_and_close_isolation():
+    first_fonts = DiagramFonts()
+    samples = [
+        ("Short", False, 240000, None),
+        ("OrderService -> PaymentGatewayRepository", True, 120000, None),
+        ("Alpha Beta Gamma Delta Epsilon Zeta Eta Theta", False, 140000, 14000),
+        ("VeryLongUnbrokenIdentifierWithoutSpaces" * 3, False, 100000, 12000),
+        ("Mixed 数据库 & e\u0301 -> 👩‍💻", True, 160000, 10000),
+    ]
+    baseline = [
+        first_fonts.prepare(text, bold=bold, max_width=mw, font_size=fs)
+        for text, bold, mw, fs in samples
+    ]
+    first_fonts.close()
+    with pytest.raises(KeyError):
+        first_fonts.prepare("Short")
+
+    second_fonts = DiagramFonts()
+    try:
+        repeated = [
+            second_fonts.prepare(text, bold=bold, max_width=mw, font_size=fs)
+            for text, bold, mw, fs in samples
+        ]
+        assert repeated == baseline
+    finally:
+        second_fonts.close()

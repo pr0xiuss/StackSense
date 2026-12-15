@@ -57,6 +57,18 @@ DOMAINS = frozenset(
 )
 
 
+def canonical_json_bytes(value: object) -> bytes:
+    """Encode already-validated JSON primitives with C2 ordering and control escapes."""
+    encoded = json.dumps(
+        value,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    )
+    return _JSON_ESCAPE.sub(_escape_json, encoded).encode("utf-8", "strict")
+
+
 def canonical_bytes(value: object) -> bytes:
     """Integer-only canonical JSON, no normalization or short control escapes.
 
@@ -87,14 +99,7 @@ def canonical_bytes(value: object) -> bytes:
 
     # For Unicode scalars, code-point and UTF-8 byte key ordering agree. Repair
     # complete escape tokens only, so a literal backslash+n is never rewritten.
-    encoded = json.dumps(
-        wire(value),
-        ensure_ascii=False,
-        sort_keys=True,
-        separators=(",", ":"),
-        allow_nan=False,
-    )
-    return _JSON_ESCAPE.sub(_escape_json, encoded).encode("utf-8", "strict")
+    return canonical_json_bytes(wire(value))
 
 
 def load_json(data: bytes, *, max_bytes: int) -> object:
@@ -143,11 +148,72 @@ def digest(domain: str, payload: object) -> str:
     return hashlib.sha256(canonical_bytes((domain, VERSION, payload))).hexdigest()
 
 
+def digest_dumped(domain: str, payload: object, *, top_level_sets: bool = False) -> str:
+    """Digest a JSON-dumped ClosedRecord payload without re-walking children."""
+    if domain not in DOMAINS:
+        raise ValueError("unsupported diagram hash domain")
+    if top_level_sets and domain in ("ss.diagram.semantic", "ss.diagram.layout"):
+        payload = normalize_sets(payload, shallow=True)
+    return hashlib.sha256(canonical_json_bytes((domain, VERSION, payload))).hexdigest()
+
+
+_SET_FIELDS = frozenset(
+    {
+        "nodes",
+        "edges",
+        "groups",
+        "ports",
+        "labels",
+        "routes",
+        "annotations",
+        "provenance",
+        "legend",
+        "counts",
+        "reasons",
+        "omitted",
+        "root_ids",
+        "selected_entity_ids",
+        "entity_kinds",
+        "statuses",
+        "relationship_kinds",
+        "boundary_ids",
+        "multi_parent",
+        "visible_member_ids",
+        "subject_ids",
+        "evidence",
+        "records",
+        "parents",
+        "layers",
+        "limitations",
+        "members",
+    }
+)
+
+
+def _canonical_set_sort_key(item: Any) -> bytes:
+    if isinstance(item, Mapping):
+        if "status" in item and "count" in item:
+            return str(item["status"]).encode("utf-8")
+        for field in ("id", "edge_id", "group_id", "key"):
+            if field in item:
+                return str(item[field]).encode("utf-8")
+        for field in ("record", "relationship", "child"):
+            if isinstance(item.get(field), Mapping):
+                return str(item[field]["id"]).encode("utf-8")
+        if "member" in item:
+            return str(item["member"]).encode("utf-8")
+    if isinstance(item, str):
+        return item.encode("utf-8")
+    return canonical_bytes(item)
+
+
 def normalize_sets(value: Any, *, owner: str = "", shallow: bool = False) -> Any:
     """Canonicalize declared C2 sets only, never path/route/glyph placement order."""
     if isinstance(value, BaseModel):
         value = value.model_dump(mode="json")
     if isinstance(value, Mapping):
+        if shallow and not (_SET_FIELDS & value.keys()) and "glyphs" not in value:
+            return value if isinstance(value, dict) else dict(value)
         return {
             key: (
                 normalize_sets(item, owner=key, shallow=shallow)
@@ -158,35 +224,6 @@ def normalize_sets(value: Any, *, owner: str = "", shallow: bool = False) -> Any
         }
     if isinstance(value, (list, tuple)):
         items = list(value) if shallow else [normalize_sets(item) for item in value]
-        sets = {
-            "nodes",
-            "edges",
-            "groups",
-            "ports",
-            "labels",
-            "routes",
-            "annotations",
-            "provenance",
-            "legend",
-            "counts",
-            "reasons",
-            "omitted",
-            "root_ids",
-            "selected_entity_ids",
-            "entity_kinds",
-            "statuses",
-            "relationship_kinds",
-            "boundary_ids",
-            "multi_parent",
-            "visible_member_ids",
-            "subject_ids",
-            "evidence",
-            "records",
-            "parents",
-            "layers",
-            "limitations",
-            "members",
-        }
         # Glyph placements retain their text order, including repeated glyphs.
         table = (
             owner == "glyphs"
@@ -194,28 +231,17 @@ def normalize_sets(value: Any, *, owner: str = "", shallow: bool = False) -> Any
             and isinstance(items[0], dict)
             and "commands" in items[0]
         )
-
-        def key(item: Any) -> bytes:
-            if isinstance(item, Mapping):
-                # PresentationEdge.statuses is an ordered summary, not a set.
-                # Its wire order is the status enum order required by C2, while
-                # the view request's plain string `statuses` remains a set.
-                if owner == "statuses" and "status" in item and "count" in item:
-                    return str(item["status"]).encode("utf-8")
-                for field in ("id", "edge_id", "group_id", "key"):
-                    if field in item:
-                        return str(item[field]).encode("utf-8")
-                for field in ("record", "relationship", "child"):
-                    if isinstance(item.get(field), Mapping):
-                        return str(item[field]["id"]).encode("utf-8")
-                if "member" in item:
-                    return str(item["member"]).encode("utf-8")
-            if isinstance(item, str):
-                return item.encode("utf-8")
-            return canonical_bytes(item)
-
-        if owner in sets or table:
-            items.sort(key=key)
+        if owner in _SET_FIELDS or table:
+            if (
+                owner == "statuses"
+                and items
+                and isinstance(items[0], Mapping)
+                and "status" in items[0]
+                and "count" in items[0]
+            ):
+                items.sort(key=lambda item: str(item["status"]).encode("utf-8"))
+            else:
+                items.sort(key=_canonical_set_sort_key)
         return tuple(items) if isinstance(value, tuple) else items
     return value
 

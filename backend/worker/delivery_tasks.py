@@ -42,10 +42,16 @@ def execute_delivery_work(task: Any, **kwargs: Any) -> dict[str, str]:
     if runtime is None:
         return {"state": "handler_unavailable"}
     try:
-        return {"state": runtime.execute(payload, str(task.request.hostname))}
+        state = runtime.execute(payload, str(task.request.hostname))
     except DeliveryContractError:
         logger.warning("delivery_claim_rejected")
         return {"state": "rejected"}
+    if state == "completed" and runtime.dispatch_enabled:
+        try:
+            runtime.dispatch()
+        except Exception:  # noqa: BLE001
+            logger.warning("delivery_immediate_dispatch_failed")
+    return {"state": state}
 
 
 @celery_app.task(bind=True, name="stacksense.reconcile_delivery", max_retries=0)

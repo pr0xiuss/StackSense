@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import hashlib
+import weakref
+from functools import partial
+from threading import Lock
 from typing import TYPE_CHECKING
 from uuid import UUID
 
@@ -14,10 +17,39 @@ from backend.platform.diagrams.contracts import (
     LayoutSpec,
     MembershipCatalog,
 )
-from backend.platform.diagrams.model import canonical_bytes, visual_id
+from backend.platform.diagrams.model import canonical_json_bytes, visual_id
 
 if TYPE_CHECKING:
     from backend.platform.diagrams.query import DiagramInput, SourceRecord
+
+
+_VALIDATION_LOCK = Lock()
+_VALIDATED_SEMANTIC: dict[
+    tuple[int, int, tuple[tuple[str, object], ...]],
+    tuple[weakref.ref[DiagramSpec], weakref.ref[MembershipCatalog]],
+] = {}
+_VALIDATED_LAYOUT: dict[
+    tuple[int, int, tuple[tuple[str, object], ...]],
+    tuple[weakref.ref[DiagramSpec], weakref.ref[LayoutSpec]],
+] = {}
+
+
+def _limits_key(limits: DiagramLimits) -> tuple[tuple[str, object], ...]:
+    return tuple(sorted(limits.model_dump().items()))
+
+
+def _drop_semantic(
+    key: tuple[int, int, tuple[tuple[str, object], ...]], _ref: object = None
+) -> None:
+    with _VALIDATION_LOCK:
+        _VALIDATED_SEMANTIC.pop(key, None)
+
+
+def _drop_layout(
+    key: tuple[int, int, tuple[tuple[str, object], ...]], _ref: object = None
+) -> None:
+    with _VALIDATION_LOCK:
+        _VALIDATED_LAYOUT.pop(key, None)
 
 
 class DiagramValidator:
@@ -31,12 +63,28 @@ class DiagramValidator:
         *,
         source: DiagramInput | None = None,
     ) -> None:
-        spec = DiagramSpec.model_validate(spec)
-        catalog = MembershipCatalog.model_validate(catalog)
+        orig_spec = spec
+        orig_catalog = catalog
+        is_models = isinstance(orig_spec, DiagramSpec) and isinstance(
+            orig_catalog, MembershipCatalog
+        )
+        lkey = _limits_key(self.limits)
+        skey = (id(orig_spec), id(orig_catalog), lkey)
+        if source is None and is_models:
+            with _VALIDATION_LOCK:
+                cached = _VALIDATED_SEMANTIC.get(skey)
+                if (
+                    cached is not None
+                    and cached[0]() is orig_spec
+                    and cached[1]() is orig_catalog
+                ):
+                    return
+        spec = DiagramSpec.model_validate(orig_spec)
+        catalog = MembershipCatalog.model_validate(orig_catalog)
+        catalog_bytes = canonical_json_bytes(catalog.model_dump(mode="json"))
         if (
             catalog.diagram_id != spec.diagram_id
-            or hashlib.sha256(canonical_bytes(catalog)).hexdigest()
-            != spec.membership_digest
+            or hashlib.sha256(catalog_bytes).hexdigest() != spec.membership_digest
         ):
             raise ValueError("diagram membership binding mismatch")
         nodes = {n.id: n for n in spec.nodes}
@@ -52,8 +100,11 @@ class DiagramValidator:
         self._cap(len(nodes), self.limits.max_nodes)
         self._cap(len(edges), self.limits.max_edges)
         self._cap(len(groups), self.limits.max_groups)
-        self._cap(len(canonical_bytes(spec)), self.limits.max_spec_bytes)
-        self._cap(len(canonical_bytes(catalog)), self.limits.max_members_bytes)
+        self._cap(
+            len(canonical_json_bytes(spec.model_dump(mode="json"))),
+            self.limits.max_spec_bytes,
+        )
+        self._cap(len(catalog_bytes), self.limits.max_members_bytes)
         self._cap(
             sum(len(e.members) for e in spec.edges),
             self.limits.max_relationship_members,
@@ -67,6 +118,7 @@ class DiagramValidator:
         if len({n.entity.id for n in spec.nodes}) != len(nodes):
             raise ValueError("duplicate canonical entity representation")
         members = {g.group_id: g.members for g in catalog.groups}
+        member_sets = {g.group_id: set(g.members) for g in catalog.groups}
         if len(members) != len(catalog.groups) or set(members) != set(groups):
             raise ValueError("catalog group set mismatch")
         represented_relationships: set[str] = set()
@@ -121,7 +173,7 @@ class DiagramValidator:
             if node.group_id is not None and node.group_id not in groups:
                 raise ValueError("missing node group")
             if node.group_id is not None and (
-                node.entity not in members[node.group_id]
+                node.entity not in member_sets[node.group_id]
                 or node.id not in groups[node.group_id].visible_member_ids
             ):
                 raise ValueError("node group membership mismatch")
@@ -158,12 +210,10 @@ class DiagramValidator:
                     (edge.source_visual_id, member.source),
                     (edge.target_visual_id, member.target),
                 ):
-                    allowed = (
-                        (nodes[endpoint].entity,)
-                        if endpoint in nodes
-                        else members[endpoint]
-                    )
-                    if entity_ref not in allowed:
+                    if endpoint in nodes:
+                        if entity_ref != nodes[endpoint].entity:
+                            raise ValueError("edge endpoint/direction mismatch")
+                    elif entity_ref not in member_sets[endpoint]:
                         raise ValueError("edge endpoint/direction mismatch")
                 for ref in member.evidence:
                     if provenance.get(ref.logical_id) != ref:
@@ -176,6 +226,14 @@ class DiagramValidator:
                     raise ValueError("missing/foreign annotation evidence")
         if source is not None:
             self._canonical(spec, catalog, source)
+        if is_models:
+            with _VALIDATION_LOCK:
+                if len(_VALIDATED_SEMANTIC) >= 64:
+                    _VALIDATED_SEMANTIC.clear()
+                _VALIDATED_SEMANTIC[skey] = (
+                    weakref.ref(orig_spec, partial(_drop_semantic, skey)),
+                    weakref.ref(orig_catalog, partial(_drop_semantic, skey)),
+                )
 
     @staticmethod
     def _canonical(
@@ -253,8 +311,24 @@ class DiagramValidator:
                 raise ValueError("foreign omission record")
 
     def layout(self, spec: DiagramSpec, layout: LayoutSpec) -> None:
-        spec = DiagramSpec.model_validate(spec)
-        layout = LayoutSpec.model_validate(layout)
+        orig_spec = spec
+        orig_layout = layout
+        is_models = isinstance(orig_spec, DiagramSpec) and isinstance(
+            orig_layout, LayoutSpec
+        )
+        lkey = _limits_key(self.limits)
+        cache_key = (id(orig_spec), id(orig_layout), lkey)
+        if is_models:
+            with _VALIDATION_LOCK:
+                cached = _VALIDATED_LAYOUT.get(cache_key)
+                if (
+                    cached is not None
+                    and cached[0]() is orig_spec
+                    and cached[1]() is orig_layout
+                ):
+                    return
+        spec = DiagramSpec.model_validate(orig_spec)
+        layout = LayoutSpec.model_validate(orig_layout)
         if (layout.diagram_id, layout.semantic_digest) != (
             spec.diagram_id,
             spec.semantic_digest,
@@ -275,7 +349,10 @@ class DiagramValidator:
         ):
             if len(set(actual)) != len(actual) or set(actual) != expected:
                 raise ValueError("layout ID set mismatch")
-        self._cap(len(canonical_bytes(layout)), self.limits.max_layout_bytes)
+        self._cap(
+            len(canonical_json_bytes(layout.model_dump(mode="json"))),
+            self.limits.max_layout_bytes,
+        )
         self._cap(
             sum(len(r.sections) for r in layout.routes), self.limits.max_route_sections
         )
@@ -448,6 +525,14 @@ class DiagramValidator:
             and layout.bounds.model_dump() != dict(x=0, y=0, width=0, height=0)
         ):
             raise ValueError("empty scene must have zero bounds")
+        if is_models:
+            with _VALIDATION_LOCK:
+                if len(_VALIDATED_LAYOUT) >= 64:
+                    _VALIDATED_LAYOUT.clear()
+                _VALIDATED_LAYOUT[cache_key] = (
+                    weakref.ref(orig_spec, partial(_drop_layout, cache_key)),
+                    weakref.ref(orig_layout, partial(_drop_layout, cache_key)),
+                )
 
     @staticmethod
     def _cap(actual: int, limit: int) -> None:

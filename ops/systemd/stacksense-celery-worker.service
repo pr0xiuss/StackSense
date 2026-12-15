@@ -9,7 +9,7 @@ Type=simple
 WorkingDirectory=%h/dev/projects/StackSense
 EnvironmentFile=-%h/dev/projects/StackSense/.env
 Environment=PYTHONUNBUFFERED=1
-ExecStart=%h/dev/projects/StackSense/venv/bin/celery -A backend.worker.celery_app:celery_app worker --loglevel=info --hostname=stacksense-worker@%H
+ExecStart=%h/dev/projects/StackSense/venv/bin/celery -A backend.worker.celery_app:celery_app worker --loglevel=info --hostname=stacksense-worker@%H --concurrency=${ANALYSIS_WORKER_CONCURRENCY} --max-tasks-per-child=50
 Restart=always
 RestartSec=5
 TimeoutStopSec=120

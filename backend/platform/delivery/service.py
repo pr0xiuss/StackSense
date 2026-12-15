@@ -560,6 +560,26 @@ class DeliveryCoordinator:
                 )
         return count
 
+    def discover_version(self, record: ArchitectureVersionResponse) -> int:
+        """Ensure one exact published version without scanning the global backlog."""
+        with self.reader() as reader:
+            try:
+                header, inspection = reader.inspect_requested_with_header(record)
+            except DeliveryContractError, ValueError:
+                return 0
+        with self.session() as session, session.begin():
+            SqlAlchemyDeliveryRepository(session).ensure_bundle(
+                inspection.scope,
+                self.policy,
+                inspection.eligibility,
+                revisit_seconds=self.budgets.revisit_seconds,
+                runtime_profile=self.budgets.model_dump(mode="json"),
+                source_header=json.loads(
+                    TypeAdapter(PublishedArchitectureHeader).dump_json(header)
+                ),
+            )
+        return 1
+
     def discover(self) -> int:
         """One bounded leased page; reset after a complete pass, revisit waits."""
         key = fingerprint("delivery.discovery-policy", self.policy)

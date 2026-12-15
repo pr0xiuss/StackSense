@@ -195,9 +195,9 @@ class PublishedVersionReader:
             )
         return document
 
-    def inspect_requested(
+    def inspect_requested_with_header(
         self, record: ArchitectureVersionResponse
-    ) -> EligibilityInspection:
+    ) -> tuple[PublishedArchitectureHeader, EligibilityInspection]:
         """Compose only exported exact-version read contracts, never a latest alias."""
         document = self._source.load_exact(record.id, record.project_id)
         if document is None:
@@ -224,4 +224,10 @@ class PublishedVersionReader:
                 conflicts=record.conflict_count,
             ),
         )
-        return self.inspect_eligibility(header)
+        return header, self.inspect_eligibility(header)
+
+    def inspect_requested(
+        self, record: ArchitectureVersionResponse
+    ) -> EligibilityInspection:
+        """Compose only exported exact-version read contracts, never a latest alias."""
+        return self.inspect_requested_with_header(record)[1]

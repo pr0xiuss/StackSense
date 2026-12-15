@@ -251,6 +251,9 @@ def execute_analysis_task(
                 and settings.delivery_dispatch_enabled
             ):
                 try:
+                    from backend.platform.analysis.application.dependencies import (
+                        get_architecture_query_service,
+                    )
                     from backend.platform.delivery_composition import (
                         get_output_delivery_coordinator,
                     )
@@ -258,7 +261,22 @@ def execute_analysis_task(
 
                     coord = get_output_delivery_coordinator()
                     if coord is not None and coord.dispatch_enabled:
-                        coord.discover()
+                        completed_analysis = analysis_repo.get_by_id(
+                            analysis_uuid, project_uuid
+                        )
+                        if (
+                            completed_analysis is not None
+                            and completed_analysis.published_version_id is not None
+                            and callable(getattr(coord, "discover_version", None))
+                        ):
+                            version_record = get_architecture_query_service(
+                                session=session
+                            ).get_version(
+                                completed_analysis.published_version_id, project_uuid
+                            )
+                            coord.discover_version(version_record)
+                        else:
+                            coord.discover()
                         coord.dispatch()
                     else:
                         reconcile_delivery.delay()

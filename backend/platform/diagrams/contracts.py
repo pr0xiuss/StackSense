@@ -46,7 +46,9 @@ from backend.platform.delivery.contracts import (
 )
 from backend.platform.diagrams.model import (
     canonical_bytes,
+    canonical_json_bytes,
     digest,
+    digest_dumped,
     load_json,
     normalize_sets,
 )
@@ -167,8 +169,8 @@ class ClosedRecord(BaseModel):
 
     def to_bytes(self) -> bytes:
         # Revalidation catches unsafe model_construct/model_copy(update=...).
-        type(self).model_validate(self)
-        return canonical_bytes(self)
+        validated = type(self).model_validate(self)
+        return canonical_json_bytes(validated.model_dump(mode="json"))
 
 
 class CanonicalDiagramScope(ClosedRecord):
@@ -557,7 +559,7 @@ class DiagramSpec(ClosedRecord):
             raise ValueError("diagram/view template mismatch")
         if not self.diagram_id.startswith("diagram://"):
             raise ValueError("invalid diagram ID domain")
-        expected = digest(
+        expected = digest_dumped(
             "ss.diagram.semantic",
             self.model_dump(mode="json", exclude={"semantic_digest"}),
         )
@@ -682,8 +684,10 @@ class LayoutSpec(ClosedRecord):
     def valid_digest(self) -> Self:
         if (self.layout_schema_version == "1.0.0") != (self.presentation is None):
             raise ValueError("layout presentation schema mismatch")
-        expected = digest(
-            "ss.diagram.layout", self.model_dump(mode="json", exclude={"layout_digest"})
+        expected = digest_dumped(
+            "ss.diagram.layout",
+            self.model_dump(mode="json", exclude={"layout_digest"}),
+            top_level_sets=True,
         )
         if expected != self.layout_digest:
             raise ValueError("diagram layout digest mismatch")

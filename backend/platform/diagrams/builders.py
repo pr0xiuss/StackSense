@@ -54,6 +54,7 @@ from backend.platform.diagrams.contracts import (
     ViewDefinition,
 )
 from backend.platform.diagrams.model import (
+    canonical_bytes,
     digest,
     normalize_sets,
     template_rules,
@@ -636,9 +637,27 @@ class _Build:
                 )
         return selected
 
-    def finish(self) -> BuiltDiagram:
+    def finish(
+        self,
+        *,
+        precomputed_groups: (
+            tuple[
+                list[DiagramGroup],
+                list[GroupMembership],
+                dict[str, str],
+                dict[str, str],
+                tuple[tuple[str, ...], ...],
+            ]
+            | None
+        ) = None,
+        precomputed_rel_groups: (
+            list[tuple[str, str, tuple[SourceRelationship, ...]]] | None
+        ) = None,
+    ) -> BuiltDiagram:
         self.check()
-        groups, memberships, node_groups, mapped, cycles = self._groups()
+        groups, memberships, node_groups, mapped, cycles = (
+            precomputed_groups if precomputed_groups is not None else self._groups()
+        )
         presentation_members = {
             ref.logical_id
             for group, membership in zip(groups, memberships, strict=True)
@@ -700,7 +719,11 @@ class _Build:
                 )
         edges: list[DiagramEdge] = []
         represented: set[str] = set()
-        for a, b, relations in self.relationship_groups(mapped, groups):
+        for a, b, relations in (
+            precomputed_rel_groups
+            if precomputed_rel_groups is not None
+            else self.relationship_groups(mapped, groups)
+        ):
             self.check()
             members = tuple(
                 RelationshipMember(
@@ -1708,7 +1731,7 @@ def build_from_source(
         records: list[SourceRecord] = []
         for row in source.scan(collection, scope, budget):
             count += 1
-            size += len(row.to_bytes())
+            size += len(canonical_bytes(row))
             _cap(count, budget.limits.max_retained_records)
             _cap(size, budget.limits.max_retained_bytes)
             records.append(row)
@@ -1726,42 +1749,76 @@ def build_from_source(
     plan = _Build(data, template, budget.limits, request, budget.check)
     # Select first; do not retain evidence for every repository relationship.
     # Both phases use the same pure selection/bundle rules, including caps.
-    groups, _, _, mapped, _ = plan._groups()
+    group_state = plan._groups()
+    groups, _, _, mapped, _ = group_state
+    rel_groups = plan.relationship_groups(mapped, groups)
     keys = {
         k
         for e in data.entities
         if e.record.logical_id in plan.selected
         for k in e.evidence_ids
     }
-    keys.update(
-        k
-        for _, _, group in plan.relationship_groups(mapped, groups)
-        for e in group
-        for k in e.evidence_ids
-    )
+    keys.update(k for _, _, group in rel_groups for e in group for k in e.evidence_ids)
     for unresolved in data.unresolved:
         keys.update(unresolved.evidence_ids)
     for conflict in data.conflicts:
         keys.update(conflict.evidence_ids)
-    evidence = []
-    total = 0
-    for row in source.scan("evidence", scope, budget):
-        total += 1
-        if not isinstance(row, EvidenceProvenance):
-            raise ValueError("diagram_integrity_error")
-        if row.record.logical_id in keys:
+    scan_ref = getattr(source, "scan_referenced_evidence", None)
+    if callable(scan_ref):
+        total, evidence = scan_ref(scope, keys, budget)
+        for row in evidence:
             count += 1
-            size += len(row.to_bytes())
+            size += len(canonical_bytes(row))
             _cap(count, budget.limits.max_retained_records)
             _cap(size, budget.limits.max_retained_bytes)
-            evidence.append(row)
+    else:
+        evidence_list: list[EvidenceProvenance] = []
+        total = 0
+        for row in source.scan("evidence", scope, budget):
+            total += 1
+            if not isinstance(row, EvidenceProvenance):
+                raise ValueError("diagram_integrity_error")
+            if row.record.logical_id in keys:
+                count += 1
+                size += len(canonical_bytes(row))
+                _cap(count, budget.limits.max_retained_records)
+                _cap(size, budget.limits.max_retained_bytes)
+                evidence_list.append(row)
+        evidence = tuple(evidence_list)
     if source.header(scope, budget) != completeness:
         raise ValueError("diagram_integrity_error")
-    final = data.model_copy(
-        update={"evidence": tuple(evidence), "evidence_total": total}
-    )
-    result = BUILDERS[template].build(
-        final, budget.limits, request, checkpoint=budget.check
+    if total < len(evidence):
+        raise ValueError("diagram_integrity_error")
+    for actual, expected in (
+        (len(data.entities), completeness.architecture_entities),
+        (len(data.relationships), completeness.architecture_relationships),
+        (len(data.unresolved), completeness.architecture_unresolved_relationships),
+        (len(data.conflicts), completeness.architecture_conflicts),
+    ):
+        if actual != expected:
+            raise ValueError("diagram_integrity_error")
+    ev_ids: set[tuple[str, UUID]] = set()
+    ev_logical: set[tuple[str, str]] = set()
+    for row in evidence:
+        budget.check()
+        if (row.record.record_type, row.record.id) in ev_ids or (
+            row.record.record_type,
+            row.record.logical_id,
+        ) in ev_logical:
+            raise ValueError("diagram_integrity_error")
+        ev_ids.add((row.record.record_type, row.record.id))
+        ev_logical.add((row.record.record_type, row.record.logical_id))
+        _cap(len(row.record.logical_id.encode()), budget.limits.max_logical_id_bytes)
+        if row.source_fact_key is not None:
+            _cap(
+                len(row.source_fact_key.encode()),
+                budget.limits.max_source_fact_key_bytes,
+            )
+    final = data.model_copy(update={"evidence": evidence, "evidence_total": total})
+    plan.data = final
+    result = plan.finish(
+        precomputed_groups=group_state,
+        precomputed_rel_groups=rel_groups,
     )
     if source.header(scope, budget) != completeness:
         raise ValueError("diagram_integrity_error")

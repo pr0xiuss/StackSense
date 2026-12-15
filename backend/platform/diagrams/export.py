@@ -361,8 +361,8 @@ def prepare_layout(
         ),
         presentation=built.presentation,
     )
-    result = LayoutSpec.model_validate_json(
-        canonical_bytes({**raw, "layout_digest": digest("ss.diagram.layout", raw)})
+    result = LayoutSpec.model_validate(
+        {**raw, "layout_digest": digest("ss.diagram.layout", raw)}
     )
     DiagramValidator(limits).layout(spec, result)
     return result
