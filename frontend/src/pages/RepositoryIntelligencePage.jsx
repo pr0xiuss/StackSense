@@ -40,6 +40,13 @@ export default function RepositoryIntelligencePage({
   };
 
   const [activeTab, setActiveTab] = useState(getTabFromLocation);
+  const [cameFromSearch, setCameFromSearch] = useState(false);
+
+  const getHashSearchParams = () => {
+    const hash = window.location.hash || '';
+    const qIndex = hash.indexOf('?');
+    return qIndex !== -1 ? new URLSearchParams(hash.slice(qIndex)) : new URLSearchParams();
+  };
 
   useEffect(() => {
     const onHashChange = () => {
@@ -49,14 +56,19 @@ export default function RepositoryIntelligencePage({
     return () => window.removeEventListener('hashchange', onHashChange);
   }, []);
 
-  const handleTabChange = (tab) => {
+  const handleTabChange = (tab, extraParams = {}) => {
     setActiveTab(tab);
     const hash = window.location.hash || '';
     const baseHash = hash.split('?')[0];
     if (tab === 'diagrams') {
       window.location.hash = baseHash;
     } else {
-      window.location.hash = `${baseHash}?tab=${tab}`;
+      const sp = new URLSearchParams();
+      sp.set('tab', tab);
+      for (const [k, v] of Object.entries(extraParams)) {
+        if (v) sp.set(k, v);
+      }
+      window.location.hash = `${baseHash}?${sp.toString()}`;
     }
   };
 
@@ -82,6 +94,29 @@ export default function RepositoryIntelligencePage({
 
   // Query, search, and evidence hook
   const queryHook = useIntelligenceQuery(versionId, { projectId });
+
+  // Refresh search status when delivery marks search_projection COMPLETED
+  const searchSlotState = deliveryHook.delivery?.slots?.find(
+    (s) => s.slot?.kind === 'search_projection' || s.work_kind === 'search_projection'
+  )?.state;
+  useEffect(() => {
+    if (searchSlotState === 'COMPLETED') {
+      queryHook.fetchSearchStatus?.();
+    }
+  }, [searchSlotState]);
+
+  // Restore deep-linked entity in Knowledge Explorer on mount / version load
+  useEffect(() => {
+    if (!versionId || !projectId || activeTab !== 'knowledge') return;
+    const sp = getHashSearchParams();
+    const entityIdParam = sp.get('entity_id');
+    const logicalIdParam = sp.get('logical_id');
+    if (entityIdParam && queryHook.selectedSubject?.record_id !== entityIdParam) {
+      queryHook.selectKnowledgeEntity({ record_id: entityIdParam, selector_type: 'record_id' });
+    } else if (logicalIdParam && queryHook.selectedSubject?.logical_id !== logicalIdParam) {
+      queryHook.selectKnowledgeEntity({ logical_id: logicalIdParam, selector_type: 'logical_id' });
+    }
+  }, [versionId, projectId, activeTab]);
 
   if (loading) {
     return (
@@ -184,8 +219,12 @@ export default function RepositoryIntelligencePage({
                 <SearchPanel
                   searchQuery={queryHook.searchQuery}
                   setSearchQuery={queryHook.setSearchQuery}
+                  searchCategory={queryHook.searchCategory}
+                  onCategoryChange={queryHook.changeSearchCategory}
+                  searchSort={queryHook.searchSort}
+                  onSortChange={queryHook.changeSearchSort}
                   searchFilters={queryHook.searchFilters}
-                  setSearchFilters={queryHook.setSearchFilters}
+                  setSearchFilters={queryHook.changeSearchFilters}
                   searchStatus={queryHook.searchStatus}
                   searchPage={queryHook.searchPage}
                   searchLoading={queryHook.searchLoading}
@@ -193,13 +232,26 @@ export default function RepositoryIntelligencePage({
                   searchCursorIndex={queryHook.searchCursorIndex}
                   hasMoreSearch={queryHook.hasMoreSearch}
                   onSearch={queryHook.executeSearch}
+                  onClearSearch={queryHook.clearSearch}
                   onNextPage={queryHook.nextSearchPage}
                   onPrevPage={queryHook.prevSearchPage}
                   onInspectSubject={(subj) => {
-                    handleTabChange('knowledge');
-                    queryHook.setSelectorType('logical_id');
-                    queryHook.setSelectorValue(subj.logical_id);
-                    queryHook.executeKnowledgeQuery({ type: 'logical_id', value: subj.logical_id });
+                    if (subj.record_kind === 'relationship') {
+                      queryHook.openEvidence({
+                        relationship_id: subj.record_id,
+                        name: subj.name || 'Relationship Evidence',
+                      });
+                      return;
+                    }
+                    setCameFromSearch(true);
+                    handleTabChange('knowledge', {
+                      ...(subj.logical_id ? { logical_id: subj.logical_id } : {}),
+                    });
+                    queryHook.selectKnowledgeEntity({
+                      record_id: subj.record_id,
+                      logical_id: subj.logical_id,
+                      selector_type: subj.record_id ? 'record_id' : 'logical_id',
+                    });
                   }}
                   onOpenEvidence={(subj) => queryHook.openEvidence(subj)}
                 />
@@ -214,21 +266,49 @@ export default function RepositoryIntelligencePage({
                 className="intelligence-panel"
               >
                 <KnowledgePanel
-                  selectorType={queryHook.selectorType}
-                  setSelectorType={queryHook.setSelectorType}
-                  selectorValue={queryHook.selectorValue}
-                  setSelectorValue={queryHook.setSelectorValue}
-                  operation={queryHook.operation}
-                  setOperation={queryHook.setOperation}
-                  knowledgeResponse={queryHook.knowledgeResponse}
+                  candidateQuery={queryHook.candidateQuery}
+                  setCandidateQuery={queryHook.setCandidateQuery}
+                  candidateResults={queryHook.candidateResults}
+                  candidateLoading={queryHook.candidateLoading}
+                  candidateError={queryHook.candidateError}
+                  onSearchCandidates={queryHook.searchKnowledgeCandidates}
+                  ambiguityCandidates={queryHook.ambiguityCandidates}
+                  selectedSubject={queryHook.selectedSubject}
+                  onSelectEntity={async (sel) => {
+                    const resolved = await queryHook.selectKnowledgeEntity(sel);
+                    if (resolved?.record_id) {
+                      handleTabChange('knowledge', { entity_id: resolved.record_id });
+                    }
+                  }}
+                  onClearSelection={() => {
+                    queryHook.clearKnowledgeSelection();
+                    handleTabChange('knowledge');
+                  }}
                   knowledgeLoading={queryHook.knowledgeLoading}
                   knowledgeError={queryHook.knowledgeError}
-                  onExecuteQuery={queryHook.executeKnowledgeQuery}
+                  knowledgeTab={queryHook.knowledgeTab}
+                  onTabChange={queryHook.changeKnowledgeTab}
+                  relationshipsState={queryHook.relationshipsState}
+                  dependenciesState={queryHook.dependenciesState}
+                  dependentsState={queryHook.dependentsState}
+                  containmentState={queryHook.containmentState}
+                  pathsState={queryHook.pathsState}
+                  entityEvidenceState={queryHook.entityEvidenceState}
+                  onLoadTab={queryHook.loadKnowledgeTab}
+                  onQueryPaths={queryHook.queryBoundedPaths}
                   contextBundle={queryHook.contextBundle}
+                  onCloseContext={queryHook.clearContextBundle}
                   contextLoading={queryHook.contextLoading}
                   contextError={queryHook.contextError}
                   onAssembleContext={queryHook.assembleContext}
                   onOpenEvidence={(subj) => queryHook.openEvidence(subj)}
+                  graphUrl={`#/projects/${projectId}/repositories/${repositoryId}/analyses/${analysisId}/architecture/${versionId}/graph`}
+                  architectureModelUrl={`#/projects/${projectId}/repositories/${repositoryId}/analyses/${analysisId}/architecture/${versionId}`}
+                  cameFromSearch={cameFromSearch}
+                  onBackToSearch={() => {
+                    setCameFromSearch(false);
+                    handleTabChange('search');
+                  }}
                 />
               </section>
             )}

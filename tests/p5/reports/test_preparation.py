@@ -6,12 +6,14 @@ import pytest
 
 from backend.platform.delivery.contracts import DiagramTemplate
 from backend.platform.reports.contracts import (
+    ComponentArchitectureSection,
     CoverageSection,
+    DependenciesFlowsSection,
     DiagnosticsSection,
     DiagramsSection,
-    InventorySection,
-    MetadataSection,
+    OverviewSection,
     ProvenanceSection,
+    SystemArchitectureSection,
 )
 from backend.platform.reports.preparation import ReportPreparer
 from tests.p5.reports.conftest import (
@@ -36,16 +38,18 @@ def test_report_preparer_end_to_end() -> None:
 
     spec, snapshot, prepared_report = preparer.prepare(context)
 
-    # 1. Check spec integrity
+    # 1. Check spec integrity (v2 8-section structure)
     assert spec.c4_version == "1.0.0"
     assert spec.report_type == "architecture_analysis"
-    assert len(spec.sections) == 6
-    assert isinstance(spec.sections[0], MetadataSection)
-    assert isinstance(spec.sections[1], InventorySection)
-    assert isinstance(spec.sections[2], DiagramsSection)
-    assert isinstance(spec.sections[3], DiagnosticsSection)
-    assert isinstance(spec.sections[4], CoverageSection)
-    assert isinstance(spec.sections[5], ProvenanceSection)
+    assert len(spec.sections) == 8
+    assert isinstance(spec.sections[0], OverviewSection)
+    assert isinstance(spec.sections[1], SystemArchitectureSection)
+    assert isinstance(spec.sections[2], ComponentArchitectureSection)
+    assert isinstance(spec.sections[3], DependenciesFlowsSection)
+    assert isinstance(spec.sections[4], DiagramsSection)
+    assert isinstance(spec.sections[5], DiagnosticsSection)
+    assert isinstance(spec.sections[6], CoverageSection)
+    assert isinstance(spec.sections[7], ProvenanceSection)
 
     # 2. Check all 4 diagrams in order
     assert len(spec.diagram_inputs) == 4
@@ -55,7 +59,7 @@ def test_report_preparer_end_to_end() -> None:
     assert spec.diagram_inputs[3].template == DiagramTemplate.DATA_FLOW
 
     # 3. Check diagnostics
-    diag_section = spec.sections[3]
+    diag_section = spec.sections[5]
     assert isinstance(diag_section, DiagnosticsSection)
     assert len(diag_section.diagnostics) == 6
     assert all(

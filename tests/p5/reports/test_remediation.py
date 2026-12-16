@@ -244,7 +244,8 @@ def test_full_canonical_pagination_and_actual_coverage(inputs):
     preparer.architecture_query = Source()
     spec, _, _ = preparer.prepare(context)
     assert spec.coverage.total_entities == 350
-    assert spec.sections[1].counts_by_kind == (("service", 350),)
+    assert spec.sections[0].component_category_counts[0].name == "service"
+    assert spec.sections[0].component_category_counts[0].count == 350
     assert spec.coverage.selected_inventory_count == 200
     assert spec.coverage.omitted_inventory_count == 150
     assert spec.coverage.persisted_coverage is None

@@ -41,6 +41,7 @@ DEFAULT_SEARCH_TIMEOUT_SECONDS: Final[float] = 2.0
 MAX_SEARCH_TIMEOUT_SECONDS: Final[float] = 5.0
 MAX_SEARCH_QUERY_LENGTH: Final[int] = 500
 MAX_SEARCH_CURSOR_LENGTH: Final[int] = 2048
+SearchSortOrder = Literal["relevance", "name_asc"]
 SearchResourceState = Literal["PENDING", "RUNNING", "COMPLETED", "FAILED", "STALE"]
 SearchFreshness = Literal[
     "CURRENT", "STALE", "BUILDING", "FAILED", "UNAVAILABLE", "UNKNOWN"
@@ -231,6 +232,7 @@ class SearchRequest(BaseModel):
     entity_kinds: tuple[str, ...] | None = None
     statuses: tuple[str, ...] | None = None
     limit: int = Field(default=DEFAULT_SEARCH_LIMIT, ge=1, le=MAX_SEARCH_LIMIT)
+    sort: SearchSortOrder = "relevance"
     cursor: str | None = Field(default=None, max_length=MAX_SEARCH_CURSOR_LENGTH)
     timeout_seconds: float = Field(
         default=DEFAULT_SEARCH_TIMEOUT_SECONDS, gt=0, le=MAX_SEARCH_TIMEOUT_SECONDS
@@ -276,8 +278,14 @@ class SearchHit(BaseModel):
     title: str
     kind: str | None = None
     status: str | None = None
+    namespace: str | None = None
+    safe_metadata: dict[str, Any] = Field(default_factory=dict)
     source_logical_id: str | None = None
+    source_title: str | None = None
+    source_kind: str | None = None
     target_logical_id: str | None = None
+    target_title: str | None = None
+    target_kind: str | None = None
     evidence_ids: tuple[str, ...] = Field(default_factory=tuple)
     source_reference: SourceReferenceDescriptor | None = None
     rank_tier: int = Field(
@@ -304,6 +312,8 @@ class SearchPage(BaseModel):
     index_uuid: str = Field(min_length=1)
     items: tuple[SearchHit, ...]
     total_hits: int = Field(ge=0)
+    category_counts: dict[str, int] | None = None
+    took_ms: int | None = Field(default=None, ge=0)
     has_more: bool
     next_cursor: str | None = None
     capabilities: SearchCapabilities = Field(default_factory=SearchCapabilities)

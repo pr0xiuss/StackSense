@@ -3697,3 +3697,337 @@ def test_five_store_coexistence_in_data_flow_postgres_mongo_neo4j_es_celery() ->
     assert "Neo4j (neo4j, declared)" in node_names
     assert "Elasticsearch (elasticsearch, declared)" in node_names
     assert any("Queue" in n for n in node_names)
+
+
+def test_shared_settings_factory_consolidates_to_single_postgres() -> None:
+    from backend.platform.diagrams.builders import (
+        ComponentArchitectureBuilder,
+        SystemOverviewBuilder,
+    )
+    from backend.platform.diagrams.configuration import DiagramLimits
+    from backend.platform.diagrams.contracts import (
+        CanonicalDiagramScope,
+        DiagramTemplate,
+    )
+    from backend.platform.diagrams.query import (
+        ArchitectureEntityResponse,
+        ArchitectureEvidenceResponse,
+        ArchitectureRelationshipResponse,
+        CompletenessSnapshot,
+        DiagramInput,
+        _project,
+    )
+
+    files = [
+        (
+            "backend/requirements.txt",
+            b"fastapi==0.115.0\nsqlalchemy==2.0.0\npsycopg==3.2.0\n",
+            ArtifactCategory.CONFIGURATION,
+            SupportLevel.PARTIAL,
+        ),
+        (
+            "backend/config.py",
+            b"from pydantic import SecretStr\n"
+            b"from pydantic_settings import BaseSettings\n"
+            b"class AppDbSettings(BaseSettings):\n"
+            b"    database_url: SecretStr\n",
+            ArtifactCategory.SOURCE_CODE,
+            SupportLevel.FULL,
+        ),
+        (
+            "backend/di.py",
+            b"from backend.config import AppDbSettings\n"
+            b"def get_db_settings() -> AppDbSettings:\n"
+            b"    return AppDbSettings()\n",
+            ArtifactCategory.SOURCE_CODE,
+            SupportLevel.FULL,
+        ),
+        (
+            "backend/infra/postgres.py",
+            b"from sqlalchemy import create_engine\n"
+            b"from backend.config import AppDbSettings\n"
+            b"class Database:\n"
+            b"    def __init__(self, settings: AppDbSettings):\n"
+            b"        url = settings.database_url.get_secret_value()\n"
+            b"        self._engine = create_engine(url)\n",
+            ArtifactCategory.SOURCE_CODE,
+            SupportLevel.FULL,
+        ),
+        (
+            "backend/diagrams/deps.py",
+            b"from sqlalchemy import create_engine\n"
+            b"from sqlalchemy.engine import make_url\n"
+            b"from backend.di import get_db_settings\n"
+            b"def get_engine():\n"
+            b"    raw = get_db_settings().database_url.get_secret_value()\n"
+            b"    return create_engine(\n"
+            b"        make_url(raw).set(drivername='postgresql+psycopg')\n"
+            b"    )\n",
+            ArtifactCategory.SOURCE_CODE,
+            SupportLevel.FULL,
+        ),
+        (
+            "backend/reports/deps.py",
+            b"from sqlalchemy import create_engine\n"
+            b"from sqlalchemy.engine import make_url\n"
+            b"from backend.di import get_db_settings\n"
+            b"def get_report_engine():\n"
+            b"    return create_engine(\n"
+            b"        make_url(\n"
+            b"            get_db_settings().database_url.get_secret_value()\n"
+            b"        ).set(drivername='postgresql+psycopg')\n"
+            b"    )\n",
+            ArtifactCategory.SOURCE_CODE,
+            SupportLevel.FULL,
+        ),
+        (
+            "backend/app.py",
+            b"from fastapi import FastAPI\n"
+            b"app = FastAPI()\n"
+            b"@app.get('/health')\n"
+            b"def health(): return {'ok': True}\n",
+            ArtifactCategory.SOURCE_CODE,
+            SupportLevel.FULL,
+        ),
+    ]
+    _, _, arch = _run_pipeline(files)
+    pg_entities = [
+        e
+        for e in arch.entities
+        if e.kind == ArchitectureEntityKind.DATABASE
+        and e.metadata.get("infrastructure_technology") == "postgresql"
+    ]
+    assert len(pg_entities) == 1
+    pg = pg_entities[0]
+    assert pg.name == "PostgreSQL (AppDbSettings.database_url, configured)"
+    ev_by_id = {ev.logical_id: ev for ev in arch.evidence}
+    ev_paths = {ev_by_id[eid].path for eid in pg.evidence_ids if eid in ev_by_id}
+    assert {
+        "backend/config.py",
+        "backend/di.py",
+        "backend/infra/postgres.py",
+        "backend/diagrams/deps.py",
+        "backend/reports/deps.py",
+    } <= ev_paths
+
+    ent_resps = tuple(
+        _project(
+            ArchitectureEntityResponse(
+                id=uuid4(),
+                logical_id=e.logical_id,
+                namespace=e.namespace,
+                kind=e.kind.value,
+                name=e.name,
+                status=e.status.value,
+                evidence_ids=e.evidence_ids,
+                source_ir_keys=e.source_ir_keys,
+                metadata=dict(e.metadata),
+            )
+        )
+        for e in arch.entities
+    )
+    rel_resps = tuple(
+        _project(
+            ArchitectureRelationshipResponse(
+                id=uuid4(),
+                logical_id=r.logical_id,
+                kind=r.kind.value,
+                source_logical_id=r.source_logical_id,
+                target_logical_id=r.target_logical_id,
+                status=r.status.value,
+                evidence_ids=r.evidence_ids,
+                source_ir_keys=r.source_ir_keys,
+                metadata=dict(r.metadata),
+            )
+        )
+        for r in arch.relationships
+    )
+    ev_resps = tuple(
+        _project(
+            ArchitectureEvidenceResponse(
+                id=uuid4(),
+                logical_id=ev.logical_id,
+                source_record_type=ev.source_record_type,
+                path=ev.path,
+                artifact_id=ev.artifact_id,
+                source_fact_key=ev.source_fact_key,
+                source_range=ev.source_range,
+                producer_id=ev.producer_id,
+                producer_version=ev.producer_version,
+                strength=ev.strength.value,
+                polarity=ev.polarity.value,
+                metadata=dict(ev.metadata),
+            )
+        )
+        for ev in arch.evidence
+    )
+    d_input = DiagramInput(
+        scope=CanonicalDiagramScope(
+            project_id=arch.project_id,
+            architecture_version_id=arch.architecture_version_id,
+            snapshot_id=arch.snapshot_id,
+            analysis_id=arch.analysis_id,
+            repository_id=arch.repository_id,
+            sequence_number=1,
+            canonical_digest="0" * 64,
+            architecture_schema_version="1.0.0",
+            ir_schema_version="1.0.0",
+        ),
+        completeness=CompletenessSnapshot(
+            total_inventory_artifacts=len(files),
+            analyzed_artifacts=len(files),
+            failed_artifacts=0,
+            total_syntax_documents=len(files),
+            total_syntax_facts=1,
+            source_entities=len(arch.entities),
+            source_relationships=len(arch.relationships),
+            source_unresolved_references=0,
+            source_conflicts=0,
+            architecture_entities=len(arch.entities),
+            architecture_relationships=len(arch.relationships),
+            architecture_unresolved_relationships=0,
+            architecture_conflicts=0,
+            is_partial=False,
+        ),
+        entities=ent_resps,
+        relationships=rel_resps,
+        evidence=ev_resps,
+        unresolved=(),
+        conflicts=(),
+        evidence_total=len(ev_resps),
+    )
+    for builder, tpl in (
+        (SystemOverviewBuilder(), DiagramTemplate.OVERVIEW),
+        (ComponentArchitectureBuilder(), DiagramTemplate.COMPONENT),
+    ):
+        built = builder.build(d_input, DiagramLimits())
+        assert built.spec.template is tpl
+        pg_nodes = [n for n in built.spec.nodes if "PostgreSQL" in n.name]
+        assert len(pg_nodes) == 1
+        assert pg_nodes[0].name == "PostgreSQL (AppDbSettings.database_url, configured)"
+
+
+def test_distinct_settings_providers_and_ambiguous_engine_stay_separate() -> None:
+    files = [
+        (
+            "backend/requirements.txt",
+            b"fastapi==0.115.0\nsqlalchemy==2.0.0\npsycopg==3.2.0\n",
+            ArtifactCategory.CONFIGURATION,
+            SupportLevel.PARTIAL,
+        ),
+        (
+            "backend/config.py",
+            b"from pydantic import SecretStr\n"
+            b"from pydantic_settings import BaseSettings\n"
+            b"class PrimaryDbSettings(BaseSettings):\n"
+            b"    database_url: SecretStr\n"
+            b"class AnalyticsDbSettings(BaseSettings):\n"
+            b"    database_url: SecretStr\n",
+            ArtifactCategory.SOURCE_CODE,
+            SupportLevel.FULL,
+        ),
+        (
+            "backend/app.py",
+            b"from fastapi import FastAPI\n"
+            b"from sqlalchemy import create_engine\n"
+            b"from sqlalchemy.engine import make_url\n"
+            b"from backend.config import PrimaryDbSettings, AnalyticsDbSettings\n"
+            b"app = FastAPI()\n"
+            b"@app.get('/health')\n"
+            b"def health(): return {'ok': True}\n"
+            b"def e1(s: PrimaryDbSettings):\n"
+            b"    return create_engine(s.database_url.get_secret_value())\n"
+            b"def e2(s: AnalyticsDbSettings):\n"
+            b"    return create_engine(s.database_url.get_secret_value())\n"
+            b"def e3(raw_url: str):\n"
+            b"    return create_engine(\n"
+            b"        make_url(raw_url).set(drivername='postgresql+psycopg')\n"
+            b"    )\n",
+            ArtifactCategory.SOURCE_CODE,
+            SupportLevel.FULL,
+        ),
+    ]
+    _, _, arch = _run_pipeline(files)
+    pg_names = {
+        e.name
+        for e in arch.entities
+        if e.kind == ArchitectureEntityKind.DATABASE
+        and e.metadata.get("infrastructure_technology") == "postgresql"
+    }
+    assert len(pg_names) == 3
+    assert "PostgreSQL (PrimaryDbSettings.database_url, configured)" in pg_names
+    assert "PostgreSQL (AnalyticsDbSettings.database_url, configured)" in pg_names
+    assert any(name.startswith("PostgreSQL (engine_") for name in pg_names)
+
+
+def test_cross_app_shared_settings_consolidates_and_preserves_scopes() -> None:
+    files = [
+        (
+            "backend/api/requirements.txt",
+            b"fastapi==0.115.0\nsqlalchemy==2.0.0\npsycopg==3.2.0\n",
+            ArtifactCategory.CONFIGURATION,
+            SupportLevel.PARTIAL,
+        ),
+        (
+            "backend/admin/requirements.txt",
+            b"flask==3.0.0\nsqlalchemy==2.0.0\npsycopg==3.2.0\n",
+            ArtifactCategory.CONFIGURATION,
+            SupportLevel.PARTIAL,
+        ),
+        (
+            "backend/shared_db.py",
+            b"from pydantic import SecretStr\n"
+            b"from pydantic_settings import BaseSettings\n"
+            b"class SharedDbSettings(BaseSettings):\n"
+            b"    database_url: SecretStr\n",
+            ArtifactCategory.SOURCE_CODE,
+            SupportLevel.FULL,
+        ),
+        (
+            "backend/api/app.py",
+            b"from fastapi import FastAPI\n"
+            b"from sqlalchemy import create_engine\n"
+            b"from backend.shared_db import SharedDbSettings\n"
+            b"app = FastAPI()\n"
+            b"@app.get('/items')\n"
+            b"def items(): return []\n"
+            b"def db(s: SharedDbSettings):\n"
+            b"    return create_engine(s.database_url.get_secret_value())\n",
+            ArtifactCategory.SOURCE_CODE,
+            SupportLevel.FULL,
+        ),
+        (
+            "backend/admin/app.py",
+            b"from flask import Flask\n"
+            b"from sqlalchemy import create_engine\n"
+            b"from backend.shared_db import SharedDbSettings\n"
+            b"app = Flask(__name__)\n"
+            b"@app.route('/admin')\n"
+            b"def admin(): return 'ok'\n"
+            b"def db(s: SharedDbSettings):\n"
+            b"    return create_engine(s.database_url.get_secret_value())\n",
+            ArtifactCategory.SOURCE_CODE,
+            SupportLevel.FULL,
+        ),
+    ]
+    _, _, arch = _run_pipeline(files)
+    pg_entities = [
+        e
+        for e in arch.entities
+        if e.kind == ArchitectureEntityKind.DATABASE
+        and e.metadata.get("infrastructure_technology") == "postgresql"
+    ]
+    assert len(pg_entities) == 1
+    pg = pg_entities[0]
+    assert pg.metadata.get("shared_across_applications") is True
+    assert set(pg.metadata.get("application_namespaces", ())) == {
+        "root:fastapi",
+        "root:flask",
+    }
+    deps_on_pg = [
+        r
+        for r in arch.relationships
+        if r.kind == ArchitectureRelationshipKind.DEPENDS_ON
+        and r.target_logical_id == pg.logical_id
+    ]
+    assert len(deps_on_pg) == 2

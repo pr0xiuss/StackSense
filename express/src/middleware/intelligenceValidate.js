@@ -17,6 +17,7 @@ const APPROVED_DIAGRAM_TEMPLATES = new Set([
 ]);
 
 const SEARCH_MODES = new Set(['lexical', 'semantic', 'hybrid']);
+const SEARCH_SORTS = new Set(['relevance', 'name_asc']);
 const EXPORT_FORMATS = new Set(['json', 'svg']);
 
 const MAX_QUERY_BYTES = 32768; // 32 KiB
@@ -189,6 +190,7 @@ function validateSearchQuery(req, res, next) {
     'entity_kinds',
     'statuses',
     'limit',
+    'sort',
     'cursor',
     'timeout_seconds',
   ];
@@ -245,6 +247,15 @@ function validateSearchQuery(req, res, next) {
       return validationError(res, 'limit must be an integer between 1 and 100.', { limit: req.query.limit });
     }
     validated.limit = parsed;
+  }
+
+  if (req.query.sort !== undefined) {
+    if (typeof req.query.sort !== 'string' || !SEARCH_SORTS.has(req.query.sort)) {
+      return validationError(res, `sort must be one of: ${Array.from(SEARCH_SORTS).join(', ')}.`, {
+        sort: req.query.sort,
+      });
+    }
+    validated.sort = req.query.sort;
   }
 
   if (req.query.cursor !== undefined) {
@@ -332,6 +343,15 @@ function validateEvidenceQuery(req, res, next) {
       return validationError(res, 'limit must be an integer between 1 and 100.', { limit: req.query.limit });
     }
     validated.limit = parsed;
+  }
+
+  if (req.query.sort !== undefined) {
+    if (typeof req.query.sort !== 'string' || !SEARCH_SORTS.has(req.query.sort)) {
+      return validationError(res, `sort must be one of: ${Array.from(SEARCH_SORTS).join(', ')}.`, {
+        sort: req.query.sort,
+      });
+    }
+    validated.sort = req.query.sort;
   }
 
   if (req.query.cursor !== undefined) {
@@ -517,6 +537,15 @@ function validateReportPageQuery(req, res, next) {
       return validationError(res, 'limit must be an integer between 1 and 100.', { limit: req.query.limit });
     }
     validated.limit = parsed;
+  }
+
+  if (req.query.sort !== undefined) {
+    if (typeof req.query.sort !== 'string' || !SEARCH_SORTS.has(req.query.sort)) {
+      return validationError(res, `sort must be one of: ${Array.from(SEARCH_SORTS).join(', ')}.`, {
+        sort: req.query.sort,
+      });
+    }
+    validated.sort = req.query.sort;
   }
 
   if (req.query.cursor !== undefined) {

@@ -121,9 +121,12 @@ def get_search_status_service(
         cursor = None
         seen = False
         for _ in range(deployment.status_max_pages):
-            page = source.list_published(
-                limit=deployment.status_page_size, cursor=cursor
-            )
+            try:
+                page = source.list_published(
+                    limit=deployment.status_page_size, cursor=cursor
+                )
+            except ValueError:
+                return None
             for header in page.items:
                 if (
                     header.project_id == scope.project_id

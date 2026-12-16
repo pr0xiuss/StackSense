@@ -91,6 +91,7 @@ class TransactionalReportPreparer(ReportPreparer):
                 get_analysis_lifecycle_service(session=session, source_gateway=gateway),
                 get_diagram_reader(),
                 self.config,
+                platform_gateway=gateway,
             )
             return preparer.prepare(context)
 

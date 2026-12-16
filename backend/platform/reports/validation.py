@@ -8,12 +8,13 @@ from backend.platform.delivery.contracts import DiagramTemplate
 from backend.platform.reports.configuration import ReportLimits
 from backend.platform.reports.contracts import (
     C4_VERSION,
+    TEMPLATE_NAME_V2,
     DiagramsSection,
     ReportContractError,
     ReportDiagramPlacement,
     ReportSpec,
 )
-from backend.platform.reports.model import c4_canonical_bytes, c4_report_spec_digest
+from backend.platform.reports.model import c4_canonical_size, c4_digest
 
 
 class ReportValidator:
@@ -30,14 +31,26 @@ class ReportValidator:
             raise ReportContractError(f"Unsupported report type: {spec.report_type}")
 
         # 1. Section order validation
-        expected_sections = (
-            "metadata",
-            "inventory",
-            "diagrams",
-            "diagnostics",
-            "coverage",
-            "provenance",
-        )
+        if spec.metadata.template == TEMPLATE_NAME_V2:
+            expected_sections: tuple[str, ...] = (
+                "overview",
+                "system_architecture",
+                "component_architecture",
+                "dependencies_flows",
+                "diagrams",
+                "diagnostics",
+                "coverage",
+                "provenance",
+            )
+        else:
+            expected_sections = (
+                "metadata",
+                "inventory",
+                "diagrams",
+                "diagnostics",
+                "coverage",
+                "provenance",
+            )
         actual_sections = tuple(s.section_kind for s in spec.sections)
         if actual_sections != expected_sections:
             raise ReportContractError(
@@ -74,6 +87,7 @@ class ReportValidator:
         diagrams_section = next(
             s for s in spec.sections if isinstance(s, DiagramsSection)
         )
+        self._is_v2_spec = spec.metadata.template == TEMPLATE_NAME_V2
         self._validate_placements(diagrams_section.placements, ordered_templates)
         references = {
             d.template: d.receipt.accepted.reference for d in spec.diagram_inputs
@@ -84,10 +98,8 @@ class ReportValidator:
             raise ReportContractError("report placement reference mismatch")
         if len(diagrams_section.placements) > self.limits.max_diagram_tiles:
             raise ReportContractError("report_limit_exceeded")
-        if (
-            len(c4_canonical_bytes(spec.model_dump(mode="python")))
-            > self.limits.max_spec_bytes
-        ):
+        raw_spec = spec.model_dump(mode="python")
+        if c4_canonical_size(raw_spec) > self.limits.max_spec_bytes:
             raise ReportContractError("report_limit_exceeded")
 
         # 4. Diagnostic limits validation
@@ -102,13 +114,15 @@ class ReportValidator:
 
         # 5. Digest validation
         if spec.report_spec_digest:
-            expected_digest = c4_report_spec_digest(spec)
+            raw_spec.pop("report_spec_digest", None)
+            expected_digest = c4_digest("ss.report.spec", raw_spec)
             if spec.report_spec_digest != expected_digest:
                 msg = (
                     f"Report spec digest mismatch: expected {expected_digest}, "
                     f"got {spec.report_spec_digest}"
                 )
                 raise ReportContractError(msg)
+        del raw_spec
 
         try:
             ReportSpec.model_validate(spec)
@@ -149,9 +163,14 @@ class ReportValidator:
                     f"Duplicate slot '{p.slot_id}' on diagram page {p.page_index}"
                 )
             page_slots.add(p.slot_id)
-            width, height = (
-                (841890, 595276) if p.slot_id == "full_landscape" else (595276, 841890)
-            )
+            if p.page_size == "A3_LANDSCAPE":
+                if self._is_v2_spec:
+                    raise ReportContractError("report_a3_disallowed_in_v2")
+                width, height = (1190551, 841890)
+            elif p.page_size == "A4_LANDSCAPE" or p.slot_id == "full_landscape":
+                width, height = (841890, 595276)
+            else:
+                width, height = (595276, 841890)
             if (
                 min_x < 36000
                 or min_y < 36000

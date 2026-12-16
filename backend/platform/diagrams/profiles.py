@@ -117,7 +117,17 @@ def build_delivery_policy(
             "diagram_presentation": PRESENTATION_FINGERPRINT,
         }
     )
+    from backend.platform.reports.configuration import RendererProfile, ReportLimits
+    from backend.platform.reports.model import c4_digest
+
     stub_fp = hashlib.sha256(b"stacksense.stub.profile.v1").hexdigest()
+    report_fp = c4_digest(
+        "ss.report.configuration",
+        {
+            "profile": RendererProfile().model_dump(mode="python"),
+            "limits": ReportLimits().model_dump(mode="python"),
+        },
+    )
     profiles: list[HandlerProfile] = [
         HandlerProfile(
             slot=WorkSlot(kind=WorkKind.SEARCH),
@@ -136,7 +146,7 @@ def build_delivery_policy(
                 producer_version="1.0.0",
                 generator_version="1.0.0",
                 output_schema_version="1.0.0",
-                configuration_fingerprint=stub_fp,
+                configuration_fingerprint=report_fp,
             ),
         ),
     ]

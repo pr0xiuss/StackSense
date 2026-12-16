@@ -9,6 +9,7 @@ from typing import Any, cast
 
 from fastapi import Depends
 from sqlalchemy import create_engine, event
+from sqlalchemy.engine import make_url
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import NullPool
 
@@ -96,8 +97,11 @@ def _session(stack: ExitStack, *, readonly: bool) -> Session:
     seconds = budget.remaining()
     # NullPool avoids borrowing the platform's unbounded pool. These are private
     # M3 connections/transactions, not a new database or canonical repository.
+    db_url = make_url(get_database_settings().database_url.get_secret_value())
+    if db_url.drivername == "postgresql":
+        db_url = db_url.set(drivername="postgresql+psycopg")
     engine = create_engine(
-        get_database_settings().database_url.get_secret_value(),
+        db_url,
         poolclass=NullPool,
         connect_args={"connect_timeout": max(1, math.floor(seconds))},
     )

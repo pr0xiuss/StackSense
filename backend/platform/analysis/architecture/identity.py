@@ -1585,6 +1585,7 @@ class _EndpointCandidateInput:
     promotion_rule_id: str
     is_settings_default: bool = False
     compose_origin: str | None = None
+    provider_key: tuple[str, str, str] | None = None
 
 
 @dataclass(frozen=True)
@@ -1598,6 +1599,7 @@ class _BrokerCandidateInput:
     promotion_rule_id: str
     is_settings_default: bool = False
     compose_origin: str | None = None
+    provider_key: tuple[str, str, str] | None = None
 
 
 def _build_deployment_records(
@@ -1724,6 +1726,7 @@ def _dependency_candidates(
     settings_env_fields: dict[tuple[str, str, str], list[tuple[str, IREvidence]]] = (
         defaultdict(list)
     )
+    settings_provider_aliases: dict[tuple[str, str], tuple[str, str, IREvidence]] = {}
     compose_env_by_var: dict[str, list[tuple[str, dict[str, Any], IREvidence]]] = (
         defaultdict(list)
     )
@@ -1756,6 +1759,22 @@ def _dependency_candidates(
                 ):
                     settings_env_fields[(evidence.path, cls_or_prov, attr)].append(
                         (raw_env_var.upper(), evidence)
+                    )
+                continue
+            if mtype == "settings_provider_alias":
+                target_spec = evidence.metadata.get("scope")
+                fn_name = evidence.metadata.get("version")
+                if (
+                    isinstance(target_spec, str)
+                    and ":" in target_spec
+                    and isinstance(fn_name, str)
+                ):
+                    target_mod, target_cls = target_spec.split(":", 1)
+                    target_path = target_mod.replace(".", "/") + ".py"
+                    settings_provider_aliases[(evidence.path, fn_name)] = (
+                        target_path,
+                        target_cls,
+                        evidence,
                     )
                 continue
             if mtype == "settings_broker_default":
@@ -2240,19 +2259,32 @@ def _dependency_candidates(
         assert isinstance(ref_module, str) and isinstance(ref_provider, str)
         assert isinstance(ref_attribute, str)
         source_path = ref_module.replace(".", "/") + ".py"
+        ev_list = [reference]
+        seen_aliases: set[tuple[str, str]] = set()
+        target_source_path, target_provider = source_path, ref_provider
+        for _ in range(4):
+            if (target_source_path, target_provider) in seen_aliases:
+                break
+            seen_aliases.add((target_source_path, target_provider))
+            aliased = settings_provider_aliases.get(
+                (target_source_path, target_provider)
+            )
+            if aliased is None:
+                break
+            target_source_path, target_provider, alias_ev = aliased
+            ev_list.append(alias_ev)
         if not _is_application_scope_path(
             reference.path
-        ) or not _is_application_scope_path(source_path):
+        ) or not _is_application_scope_path(target_source_path):
             continue
         matching_db_defaults = db_defaults_by_key.get(
-            (source_path, ref_provider, ref_attribute), []
+            (target_source_path, target_provider, ref_attribute), []
         )
         env_fields = settings_env_fields.get(
-            (source_path, ref_provider, ref_attribute), []
+            (target_source_path, target_provider, ref_attribute), []
         )
         eff_engine: str | None = None
         effective_desc = None
-        ev_list = [reference]
         is_default_only = False
         if len(matching_db_defaults) == 1:
             eff_engine, default_ev, default_desc = matching_db_defaults[0]
@@ -2314,7 +2346,7 @@ def _dependency_candidates(
         endpoint_inputs.append(
             _EndpointCandidateInput(
                 engine=eff_engine,
-                alias=f"{ref_provider}.{ref_attribute}",
+                alias=f"{target_provider}.{ref_attribute}",
                 path=reference.path,
                 scope=app_scope,
                 desc=effective_desc,
@@ -2323,6 +2355,7 @@ def _dependency_candidates(
                 promotion_rule_id="m4.infrastructure.sqlalchemy_database_configuration.v1",
                 is_settings_default=is_default_only,
                 compose_origin=_compose_evidence_origin(ev_list),
+                provider_key=(target_source_path, target_provider, ref_attribute),
             )
         )
 
@@ -2539,7 +2572,11 @@ def _dependency_candidates(
             unresolved_reason = None
         else:
             ns = ("configuration",)
-            anc = (ep_item.path, ep_item.alias, ep_item.engine)
+            anc = (
+                ("provider", *ep_item.provider_key, ep_item.engine)
+                if ep_item.provider_key is not None
+                else (ep_item.path, ep_item.alias, ep_item.engine)
+            )
             name = f"{display} ({ep_item.alias}, configured)"
             status = ArchitectureFactStatus.SUPPORTED
             basis = "configuration_alias"

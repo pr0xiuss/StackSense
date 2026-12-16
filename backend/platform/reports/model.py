@@ -65,6 +65,84 @@ def _canonicalize(value: Any) -> Any:
     )
 
 
+def _stream_c4_json(value: Any, consume: Any) -> None:
+    """Stream exact canonical C4 JSON UTF-8 bytes without full-tree duplication."""
+    if isinstance(value, BaseModel):
+        value = value.model_dump(mode="python")
+    if isinstance(value, UUID):
+        consume(b'"')
+        consume(str(value).encode("ascii"))
+        consume(b'"')
+        return
+    if isinstance(value, datetime):
+        if value.tzinfo is None:
+            raise ReportContractError("Naive datetimes are not permitted in C4")
+        utc_dt = value.astimezone(UTC)
+        consume(b'"')
+        consume(utc_dt.strftime("%Y-%m-%dT%H:%M:%S.%fZ").encode("ascii"))
+        consume(b'"')
+        return
+    if isinstance(value, Enum):
+        value = str(value.value)
+    if isinstance(value, str):
+        value.encode("utf-8", errors="strict")
+        consume(json.dumps(value, ensure_ascii=False).encode("utf-8"))
+        return
+    if value is None or isinstance(value, bool):
+        consume(b"null" if value is None else (b"true" if value else b"false"))
+        return
+    if isinstance(value, int):
+        if abs(value) > (2**53 - 1):
+            raise ReportContractError("Integer outside safe JSON 53-bit range")
+        consume(str(value).encode("ascii"))
+        return
+    if isinstance(value, float):
+        raise ReportContractError("Floating point numbers are not C4 JSON values")
+    if isinstance(value, Mapping):
+        entries = sorted((str(k), v) for k, v in value.items())
+        consume(b"{")
+        first = True
+        for k, v in entries:
+            if not first:
+                consume(b",")
+            first = False
+            consume(json.dumps(k, ensure_ascii=False).encode("utf-8"))
+            consume(b":")
+            _stream_c4_json(v, consume)
+        consume(b"}")
+        return
+    if isinstance(value, (set, frozenset)):
+        raise ReportContractError("Unordered collections are not C4 JSON values")
+    if isinstance(value, (tuple, list)):
+        consume(b"[")
+        for idx, item in enumerate(value):
+            if idx:
+                consume(b",")
+            _stream_c4_json(item, consume)
+        consume(b"]")
+        return
+    if isinstance(value, bytes):
+        consume(b'"')
+        consume(base64.b64encode(value))
+        consume(b'"')
+        return
+    raise ReportContractError(
+        f"Unsupported canonical serialization type: {type(value)}"
+    )
+
+
+def c4_canonical_size(value: Any) -> int:
+    """Compute exact canonical UTF-8 byte length via streaming."""
+    total = 0
+
+    def _count(chunk: bytes) -> None:
+        nonlocal total
+        total += len(chunk)
+
+    _stream_c4_json(value, _count)
+    return total
+
+
 def c4_canonical_json(value: Any) -> str:
     """Canonical C4 JSON encoder: compact separators, UTF-8, sorted keys."""
     canonical = _canonicalize(value)
@@ -84,8 +162,9 @@ def c4_canonical_bytes(value: Any) -> bytes:
 
 def c4_digest(tag: str, value: Any) -> str:
     """Tagged SHA-256 digest of canonical data."""
-    envelope = [tag, C4_VERSION, value]
-    return hashlib.sha256(c4_canonical_bytes(envelope)).hexdigest()
+    hasher = hashlib.sha256()
+    _stream_c4_json([tag, C4_VERSION, value], hasher.update)
+    return hasher.hexdigest()
 
 
 def c4_report_resource_id(

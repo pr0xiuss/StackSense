@@ -52,6 +52,7 @@ from backend.platform.knowledge.contracts import (
     SearchNotReadyError,
     SearchPage,
     SearchRequest,
+    SearchSortOrder,
     SearchStatus,
 )
 from backend.platform.knowledge.dependencies import (
@@ -188,6 +189,7 @@ def search_architecture_knowledge(
     ],
     mode: Annotated[str, Query()] = "lexical",
     limit: Annotated[int, Query(ge=1, le=MAX_SEARCH_LIMIT)] = DEFAULT_SEARCH_LIMIT,
+    sort: Annotated[str, Query()] = "relevance",
     cursor: Annotated[str | None, Query(max_length=MAX_SEARCH_CURSOR_LENGTH)] = None,
     document_kinds: Annotated[list[str] | None, Query()] = None,
     entity_kinds: Annotated[list[str] | None, Query()] = None,
@@ -203,6 +205,8 @@ def search_architecture_knowledge(
         return _error_response("search_invalid_mode", "Unknown search mode", 422)
     if mode != "lexical":
         return _handle_search_error(SearchCapabilityUnavailableError())
+    if sort not in {"relevance", "name_asc"}:
+        return _error_response("search_invalid_sort", "Unknown search sort order", 422)
 
     parsed_doc_kinds: tuple[KnowledgeDocumentKind, ...] | None = None
     if document_kinds:
@@ -215,6 +219,7 @@ def search_architecture_knowledge(
                 422,
             )
 
+    sort_order: SearchSortOrder = "name_asc" if sort == "name_asc" else "relevance"
     request = SearchRequest(
         project_id=project_id,
         architecture_version_id=version_id,
@@ -224,6 +229,7 @@ def search_architecture_knowledge(
         entity_kinds=tuple(entity_kinds) if entity_kinds else None,
         statuses=tuple(statuses) if statuses else None,
         limit=limit,
+        sort=sort_order,
         cursor=cursor,
         timeout_seconds=timeout_seconds,
     )

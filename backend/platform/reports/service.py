@@ -223,8 +223,10 @@ class ReportWorkHandler:
                 session.commit()
         snapshot = ReportInputSnapshot.model_validate_json(json.dumps(captured))
         spec = snapshot.report_spec
-        diagram_section = spec.sections[2]
-        if not isinstance(diagram_section, DiagramsSection):
+        diagram_section = next(
+            (s for s in spec.sections if isinstance(s, DiagramsSection)), None
+        )
+        if diagram_section is None:
             raise ValueError("report_integrity_error")
         prepared_report = PreparedReport(
             spec=spec,
@@ -270,9 +272,9 @@ class ReportWorkHandler:
         with self._get_session() as admission:
             if admission.get_bind().dialect.name == "postgresql":
                 key = int.from_bytes(
-                    hashlib.sha256(
-                        b"ss.report.render\0" + scope.project_id.bytes
-                    ).digest()[:8],
+                    hashlib.sha256(b"ss.report.render\0" + work.work_id.bytes).digest()[
+                        :8
+                    ],
                     "big",
                     signed=True,
                 )

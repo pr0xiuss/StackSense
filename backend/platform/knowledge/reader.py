@@ -15,6 +15,7 @@ import sys
 from datetime import UTC, datetime
 from time import monotonic
 from typing import Any
+from urllib.parse import unquote
 from uuid import UUID
 
 from sqlalchemy.exc import SQLAlchemyError
@@ -152,6 +153,19 @@ def decode_cursor(
     return fields
 
 
+def _fallback_label_from_logical_id(logical_id: str) -> str:
+    """Derive a readable fallback label from a canonical architecture URI."""
+    raw = logical_id.strip()
+    if "://" not in raw:
+        return raw
+    tail = unquote(raw.rsplit("/", 1)[-1])
+    if "~" in tail:
+        tail = tail.split("~", 1)[0]
+    if "/" in tail:
+        tail = tail.rsplit("/", 1)[-1]
+    return tail or raw
+
+
 class SearchReader:
     """Bounded lexical search execution engine against active index generations."""
 
@@ -225,6 +239,7 @@ class SearchReader:
                             "entity_kinds": request.entity_kinds,
                             "statuses": request.statuses,
                             "limit": request.limit,
+                            "sort": request.sort,
                             "actor": str(actor_id) if actor_id else None,
                             "index": manifest.index_uuid,
                             "profile": ref.binding.model_dump(mode="json"),
@@ -267,27 +282,55 @@ class SearchReader:
                         ttl_seconds=self._cursor_ttl,
                     ).pin_id
                     pin = self._repo.require_read_pin(pin_id, gen.generation_id, pit_id)
-                rows, total, pit_id = self._backend.search_page(
-                    manifest.index_name,
-                    pit_id=pit_id,
-                    scope=ref.scope,
-                    generation_id=str(gen.generation_id),
-                    index_uuid=manifest.index_uuid,
-                    query=request.q,
-                    document_kinds=(
+                search_kwargs: dict[str, Any] = {
+                    "pit_id": pit_id,
+                    "scope": ref.scope,
+                    "generation_id": str(gen.generation_id),
+                    "index_uuid": manifest.index_uuid,
+                    "query": request.q,
+                    "document_kinds": (
                         tuple(k.value for k in request.document_kinds)
                         if request.document_kinds
                         else None
                     ),
-                    entity_kinds=request.entity_kinds,
-                    statuses=request.statuses,
-                    size=request.limit + 1,
-                    after=after,
+                    "entity_kinds": request.entity_kinds,
+                    "statuses": request.statuses,
+                    "size": request.limit + 1,
+                    "after": after,
+                }
+                if request.sort != "relevance":
+                    search_kwargs["sort_order"] = request.sort
+                rows, total, pit_id = self._backend.search_page(
+                    manifest.index_name,
+                    **search_kwargs,
+                )
+                search_meta = (
+                    self._backend.get_last_search_meta()
+                    if hasattr(self._backend, "get_last_search_meta")
+                    else None
                 )
                 pin.pit_id = pit_id  # Elasticsearch may rotate PIT handles.
                 self._repo._session.flush()
+                page_rows = rows[: request.limit]
+                rel_refs: list[str] = []
+                for rec in page_rows:
+                    if (
+                        rec.get("document_kind")
+                        == KnowledgeDocumentKind.RELATIONSHIP.value
+                    ):
+                        if isinstance(rec.get("source_logical_id"), str):
+                            rel_refs.append(rec["source_logical_id"])
+                        if isinstance(rec.get("target_logical_id"), str):
+                            rel_refs.append(rec["target_logical_id"])
+                resolved_entities: dict[str, dict[str, str | None]] = {}
+                if rel_refs and hasattr(self._backend, "resolve_entity_summaries"):
+                    resolved_entities = self._backend.resolve_entity_summaries(
+                        manifest.index_name,
+                        pit_id=pit_id,
+                        canonical_references=rel_refs,
+                    )
                 hits = []
-                for rec in rows[: request.limit]:
+                for rec in page_rows:
                     if (
                         stored_record_digest(rec, ref.scope)
                         != rec.get("record_semantic_digest")
@@ -324,16 +367,76 @@ class SearchReader:
                         raise SearchIntegrityError(
                             "Returned search record scope mismatch"
                         )
+                    src_id = rec.get("source_logical_id")
+                    tgt_id = rec.get("target_logical_id")
+                    src_summary = (
+                        resolved_entities.get(src_id)
+                        if isinstance(src_id, str)
+                        else None
+                    )
+                    tgt_summary = (
+                        resolved_entities.get(tgt_id)
+                        if isinstance(tgt_id, str)
+                        else None
+                    )
+                    src_title = (
+                        src_summary.get("title")
+                        if src_summary and src_summary.get("title")
+                        else (
+                            _fallback_label_from_logical_id(src_id)
+                            if isinstance(src_id, str)
+                            else None
+                        )
+                    )
+                    tgt_title = (
+                        tgt_summary.get("title")
+                        if tgt_summary and tgt_summary.get("title")
+                        else (
+                            _fallback_label_from_logical_id(tgt_id)
+                            if isinstance(tgt_id, str)
+                            else None
+                        )
+                    )
+                    display_title = rec["title"]
+                    if (
+                        rec.get("document_kind")
+                        == KnowledgeDocumentKind.RELATIONSHIP.value
+                        and src_title
+                        and tgt_title
+                    ):
+                        display_title = f"{src_title} -> {tgt_title}"
+                    text_fields = rec.get("text_fields")
+                    namespace = (
+                        text_fields.get("namespace")
+                        if isinstance(text_fields, dict)
+                        and isinstance(text_fields.get("namespace"), str)
+                        else None
+                    )
+                    safe_meta = (
+                        dict(rec["safe_metadata"])
+                        if isinstance(rec.get("safe_metadata"), dict)
+                        else {}
+                    )
                     hits.append(
                         SearchHit(
                             knowledge_key=rec["knowledge_key"],
                             document_kind=KnowledgeDocumentKind(rec["document_kind"]),
                             canonical_reference=rec["canonical_reference"],
-                            title=rec["title"],
+                            title=display_title,
                             kind=rec.get("kind"),
                             status=rec.get("status"),
-                            source_logical_id=rec.get("source_logical_id"),
-                            target_logical_id=rec.get("target_logical_id"),
+                            namespace=namespace,
+                            safe_metadata=safe_meta,
+                            source_logical_id=src_id,
+                            source_title=src_title,
+                            source_kind=(
+                                src_summary.get("kind") if src_summary else None
+                            ),
+                            target_logical_id=tgt_id,
+                            target_title=tgt_title,
+                            target_kind=(
+                                tgt_summary.get("kind") if tgt_summary else None
+                            ),
                             evidence_ids=tuple(rec.get("evidence_ids") or ()),
                             source_reference=(
                                 SourceReferenceDescriptor.model_validate_json(
@@ -386,6 +489,16 @@ class SearchReader:
                     index_uuid=manifest.index_uuid,
                     items=tuple(hits),
                     total_hits=total,
+                    category_counts=(
+                        search_meta.get("category_counts")
+                        if isinstance(search_meta, dict)
+                        else None
+                    ),
+                    took_ms=(
+                        search_meta.get("took_ms")
+                        if isinstance(search_meta, dict)
+                        else None
+                    ),
                     has_more=has_more,
                     next_cursor=next_cursor,
                 )

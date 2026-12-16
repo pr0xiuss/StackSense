@@ -325,7 +325,20 @@ class Settings(BaseSettings):
     )
 
 
-@lru_cache
-def get_settings() -> Settings:
-    """Return the cached application settings."""
+@lru_cache(maxsize=4)
+def _cached_settings(_env_mtime_ns: int | None) -> Settings:
     return Settings()
+
+
+def get_settings() -> Settings:
+    """Return the cached application settings, refreshing if .env changes."""
+    from pathlib import Path
+
+    try:
+        mtime_ns: int | None = Path(".env").stat().st_mtime_ns
+    except OSError:
+        mtime_ns = None
+    return _cached_settings(mtime_ns)
+
+
+get_settings.cache_clear = _cached_settings.cache_clear  # type: ignore[attr-defined]
