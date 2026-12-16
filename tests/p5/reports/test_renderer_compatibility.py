@@ -72,10 +72,14 @@ def test_pdf_structure_and_security_validation() -> None:
     # Inspect text extracted from pages to ensure sections are present
     full_text = " ".join(page.extract_text() for page in reader.pages)
     assert "StackSense Architecture Analysis Report" in full_text
-    assert "Architecture Inventory & Boundaries" in full_text
+    assert "Architecture at a Glance" in full_text
+    assert "System Architecture" in full_text
+    assert "Component Architecture" in full_text
+    assert "Dependencies and Data Flows" in full_text
     assert "Architecture Diagrams" in full_text
-    assert "Coverage, Uncertainty & Limitations" in full_text
-    assert "Provenance, Licenses & Appendix" in full_text
+    assert "Analysis Diagnostics" in full_text
+    assert "Coverage and Limitations" in full_text
+    assert "Technical Appendix" in full_text
 
 
 def test_isolated_render_runtime_bounded_execution() -> None:

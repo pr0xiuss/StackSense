@@ -8,6 +8,7 @@ import re
 from collections import defaultdict, deque
 from dataclasses import dataclass, replace
 from pathlib import PurePosixPath
+from posixpath import normpath
 from typing import Any, Protocol
 from uuid import UUID
 
@@ -1456,6 +1457,19 @@ _DEPLOYMENT_SERVICES = {
     "elasticsearch": (ArchitectureEntityKind.DATABASE, "Elasticsearch"),
 }
 
+# Container-side ports are distinct from published host ports.  A matching
+# service name alone is not enough to identify a configured endpoint.
+_DEPLOYMENT_DEFAULT_PORTS: dict[str, frozenset[int]] = {
+    "postgresql": frozenset({5432}),
+    "mongodb": frozenset({27017}),
+    "neo4j": frozenset({7687}),
+    "mysql": frozenset({3306}),
+    "mariadb": frozenset({3306}),
+    "rabbitmq": frozenset({5672, 5671}),
+    "redis": frozenset({6379, 6380}),
+    "elasticsearch": frozenset({9200}),
+}
+
 _CONFIGURATION_DATABASES = {
     "postgresql": "PostgreSQL",
     "mysql": "MySQL",
@@ -1554,6 +1568,7 @@ class _DeploymentRecord:
     service: str
     host_hashes: frozenset[str]
     host_ports: frozenset[int]
+    container_ports: frozenset[int]
     db_hash: str | None
     is_compose: bool
 
@@ -1569,6 +1584,8 @@ class _EndpointCandidateInput:
     evidence_ids: tuple[str, ...]
     promotion_rule_id: str
     is_settings_default: bool = False
+    compose_origin: str | None = None
+    provider_key: tuple[str, str, str] | None = None
 
 
 @dataclass(frozen=True)
@@ -1581,6 +1598,8 @@ class _BrokerCandidateInput:
     evidence_ids: tuple[str, ...]
     promotion_rule_id: str
     is_settings_default: bool = False
+    compose_origin: str | None = None
+    provider_key: tuple[str, str, str] | None = None
 
 
 def _build_deployment_records(
@@ -1607,9 +1626,16 @@ def _build_deployment_records(
         if "/" not in service:
             hosts.add(_hash_identifier(service.lower()))
         ports: set[int] = set()
+        container_ports: set[int] = set()
         for pair in meta.get("ports", ()):
-            if isinstance(pair, list) and len(pair) == 2 and isinstance(pair[0], int):
+            if (
+                isinstance(pair, list)
+                and len(pair) == 2
+                and isinstance(pair[0], int)
+                and isinstance(pair[1], int)
+            ):
                 ports.add(pair[0])
+                container_ports.add(pair[1])
         db_hash = meta.get("db") if isinstance(meta.get("db"), str) else None
         is_compose = ev.metadata.get("manifest_type") == "compose_service"
         rec = _DeploymentRecord(
@@ -1618,6 +1644,7 @@ def _build_deployment_records(
             service=service,
             host_hashes=frozenset(hosts),
             host_ports=frozenset(ports),
+            container_ports=frozenset(container_ports),
             db_hash=db_hash,
             is_compose=is_compose,
         )
@@ -1637,19 +1664,36 @@ def _match_compose_deployments(
     by_engine_host: dict[tuple[str, str], list[_DeploymentRecord]],
     by_engine_port: dict[tuple[str, int], list[_DeploymentRecord]],
     compose_app_scopes: set[str],
+    compose_origin: str | None = None,
 ) -> list[_DeploymentRecord]:
     if desc is None:
         return []
     if not desc.get("local"):
         host_hash = desc.get("h")
-        if isinstance(host_hash, str):
-            return by_engine_host.get((engine, host_hash), [])
+        port = desc.get("p")
+        if isinstance(host_hash, str) and isinstance(port, int):
+            matches = by_engine_host.get((engine, host_hash), [])
+            return [
+                item
+                for item in matches
+                if (compose_origin is None or item.evidence.path == compose_origin)
+                and port
+                in (
+                    _DEPLOYMENT_DEFAULT_PORTS.get(engine, frozenset())
+                    | item.container_ports
+                )
+            ]
         return []
     if scope is not None and scope in compose_app_scopes:
         return []
     host_port = desc.get("p")
     if isinstance(host_port, int):
-        return by_engine_port.get((engine, host_port), [])
+        matches = by_engine_port.get((engine, host_port), [])
+        return [
+            item
+            for item in matches
+            if compose_origin is None or item.evidence.path == compose_origin
+        ]
     return []
 
 
@@ -1673,6 +1717,7 @@ def _dependency_candidates(
     sqlalchemy_references: list[IREvidence] = []
     prisma_datasources: list[IREvidence] = []
     compose_depends_on: list[IREvidence] = []
+    compose_build_contexts: list[IREvidence] = []
     django_settings_refs: list[IREvidence] = []
     celery_task_defs: list[IREvidence] = []
     celery_task_dispatches: list[IREvidence] = []
@@ -1681,6 +1726,7 @@ def _dependency_candidates(
     settings_env_fields: dict[tuple[str, str, str], list[tuple[str, IREvidence]]] = (
         defaultdict(list)
     )
+    settings_provider_aliases: dict[tuple[str, str], tuple[str, str, IREvidence]] = {}
     compose_env_by_var: dict[str, list[tuple[str, dict[str, Any], IREvidence]]] = (
         defaultdict(list)
     )
@@ -1713,6 +1759,22 @@ def _dependency_candidates(
                 ):
                     settings_env_fields[(evidence.path, cls_or_prov, attr)].append(
                         (raw_env_var.upper(), evidence)
+                    )
+                continue
+            if mtype == "settings_provider_alias":
+                target_spec = evidence.metadata.get("scope")
+                fn_name = evidence.metadata.get("version")
+                if (
+                    isinstance(target_spec, str)
+                    and ":" in target_spec
+                    and isinstance(fn_name, str)
+                ):
+                    target_mod, target_cls = target_spec.split(":", 1)
+                    target_path = target_mod.replace(".", "/") + ".py"
+                    settings_provider_aliases[(evidence.path, fn_name)] = (
+                        target_path,
+                        target_cls,
+                        evidence,
                     )
                 continue
             if mtype == "settings_broker_default":
@@ -1753,6 +1815,9 @@ def _dependency_candidates(
                 continue
             if mtype == "compose_depends_on":
                 compose_depends_on.append(evidence)
+                continue
+            if mtype == "compose_build_context":
+                compose_build_contexts.append(evidence)
                 continue
             if mtype == "django_settings_module":
                 django_settings_refs.append(evidence)
@@ -1905,6 +1970,34 @@ def _dependency_candidates(
         if sc:
             django_settings_by_scope[sc].add(mod_name.replace(".", "/") + ".py")
 
+    migration_endpoints: dict[tuple[str, str, str], list[IREvidence]] = defaultdict(
+        list
+    )
+    for migration in configurations:
+        tokens = set(_identifier_tokens(migration.path))
+        if (
+            not tokens.intersection({"migration", "migrations"})
+            or tokens.intersection(
+                {"test", "tests", "spec", "specs", "fixture", "fixtures"}
+            )
+            or migration.metadata.get("manifest_type")
+            != "sqlalchemy_database_configuration"
+        ):
+            continue
+        scope = scope_index.scope_for_path(migration.path)
+        engine = migration.metadata.get("name")
+        alias = migration.metadata.get("scope")
+        if (
+            not isinstance(scope, str)
+            or not isinstance(engine, str)
+            or not isinstance(alias, str)
+        ):
+            continue
+        descriptor = db_endpoint_details.get((migration.path, alias))
+        endpoint = descriptor.get("ep") if descriptor else None
+        if isinstance(endpoint, str):
+            migration_endpoints[(scope, engine, endpoint)].append(migration)
+
     for evidence in sorted(configurations, key=lambda item: item.evidence_key):
         configured_engine = evidence.metadata.get("name")
         config_alias = evidence.metadata.get("scope")
@@ -1949,17 +2042,20 @@ def _dependency_candidates(
             ):
                 continue
             rule_id = "m4.infrastructure.django_database_configuration.v1"
-        mapped_ids = tuple(
-            sorted(
-                {map_ir_evidence(document.snapshot_id, evidence).logical_id}
-                | {
-                    map_ir_evidence(
-                        document.snapshot_id, evidence_by_key[key]
-                    ).logical_id
-                    for key in (via_import[1] if via_import else ())
-                }
-            )
+        support = {map_ir_evidence(document.snapshot_id, evidence).logical_id}
+        support.update(
+            map_ir_evidence(document.snapshot_id, evidence_by_key[key]).logical_id
+            for key in (via_import[1] if via_import else ())
         )
+        endpoint = desc.get("ep") if desc else None
+        if application_scope is not None and isinstance(endpoint, str):
+            support.update(
+                map_ir_evidence(document.snapshot_id, migration).logical_id
+                for migration in migration_endpoints.get(
+                    (application_scope, configured_engine, endpoint), ()
+                )
+            )
+        mapped_ids = tuple(sorted(support))
         endpoint_inputs.append(
             _EndpointCandidateInput(
                 engine=configured_engine,
@@ -1974,20 +2070,73 @@ def _dependency_candidates(
         )
 
     def _resolve_compose_env_override(
-        env_var: str, *, expected_engines: set[str]
+        env_var: str, *, expected_engines: set[str], consumer_path: str
     ) -> tuple[str, dict[str, Any], list[IREvidence]] | None:
-        items = [
-            (eng, desc, ev)
-            for eng, desc, ev in compose_env_by_var.get(env_var, ())
-            if eng in expected_engines and isinstance(desc.get("ep"), str)
-        ]
+        def scope_evidence(ev: IREvidence) -> tuple[IREvidence, ...]:
+            service_and_var = ev.metadata.get("scope")
+            if not isinstance(service_and_var, str) or ":" not in service_and_var:
+                return ()
+            service = service_and_var.split(":", 1)[0]
+            roots: set[str] = set()
+            links: list[IREvidence] = []
+            for link in (*compose_build_contexts, *compose_depends_on):
+                context = link.metadata.get("version")
+                if (
+                    link.path != ev.path
+                    or link.metadata.get("scope") != service
+                    or not isinstance(context, str)
+                    or not context
+                    or context.startswith("/")
+                ):
+                    continue
+                parent = str(PurePosixPath(ev.path).parent)
+                root = normpath(f"{parent}/{context}")
+                if root in {"", ".", ".."} or root.startswith("../"):
+                    continue
+                roots.add(root)
+                links.append(link)
+            if len(roots) != 1:
+                return ()
+            root = next(iter(roots))
+            if consumer_path != root and not consumer_path.startswith(f"{root}/"):
+                return ()
+            frameworks = {
+                framework
+                for path, values in scope_index.frameworks_by_path.items()
+                if path == root or path.startswith(f"{root}/")
+                for framework in values
+            }
+            if len(frameworks) != 1:
+                return ()
+            return tuple(links)
+
+        items = []
+        for eng, desc, ev in compose_env_by_var.get(env_var, ()):
+            if eng not in expected_engines or not isinstance(desc.get("ep"), str):
+                continue
+            links = scope_evidence(ev)
+            if links:
+                items.append((eng, desc, ev, links))
         if not items:
             return None
-        unique_eps = {(eng, desc["ep"]) for eng, desc, _ in items}
-        if len(unique_eps) != 1:
+        unique_eps = {(eng, desc["ep"]) for eng, desc, _, _ in items}
+        if len(unique_eps) != 1 or len({ev.path for _, _, ev, _ in items}) != 1:
             return None
-        eng, desc, _ = items[0]
-        return eng, desc, [ev for _, _, ev in items]
+        eng, desc, _, _ = items[0]
+        support = {
+            item.evidence_key: item
+            for _, _, ev, links in items
+            for item in (ev, *links)
+        }
+        return eng, desc, [support[key] for key in sorted(support)]
+
+    def _compose_evidence_origin(items: list[IREvidence]) -> str | None:
+        paths = {
+            item.path
+            for item in items
+            if item.metadata.get("manifest_type") == "compose_env_endpoint"
+        }
+        return next(iter(paths)) if len(paths) == 1 else None
 
     neo4j_defaults_by_key: dict[
         tuple[str, str, str], list[tuple[IREvidence, dict[str, Any]]]
@@ -2039,7 +2188,7 @@ def _dependency_candidates(
             raw_env = default_desc.get("env")
             if isinstance(raw_env, str):
                 override = _resolve_compose_env_override(
-                    raw_env, expected_engines={"neo4j"}
+                    raw_env, expected_engines={"neo4j"}, consumer_path=reference.path
                 )
                 if override is not None:
                     _, effective_desc, comp_evs = override
@@ -2048,7 +2197,7 @@ def _dependency_candidates(
         elif len(env_fields) == 1:
             env_var, field_ev = env_fields[0]
             override = _resolve_compose_env_override(
-                env_var, expected_engines={"neo4j"}
+                env_var, expected_engines={"neo4j"}, consumer_path=reference.path
             )
             if override is not None:
                 _, effective_desc, comp_evs = override
@@ -2075,6 +2224,7 @@ def _dependency_candidates(
                 evidence_ids=mapped_ids,
                 promotion_rule_id="m4.infrastructure.neo4j_settings_default.v1",
                 is_settings_default=is_default_only,
+                compose_origin=_compose_evidence_origin(ev_list),
             )
         )
 
@@ -2109,19 +2259,32 @@ def _dependency_candidates(
         assert isinstance(ref_module, str) and isinstance(ref_provider, str)
         assert isinstance(ref_attribute, str)
         source_path = ref_module.replace(".", "/") + ".py"
+        ev_list = [reference]
+        seen_aliases: set[tuple[str, str]] = set()
+        target_source_path, target_provider = source_path, ref_provider
+        for _ in range(4):
+            if (target_source_path, target_provider) in seen_aliases:
+                break
+            seen_aliases.add((target_source_path, target_provider))
+            aliased = settings_provider_aliases.get(
+                (target_source_path, target_provider)
+            )
+            if aliased is None:
+                break
+            target_source_path, target_provider, alias_ev = aliased
+            ev_list.append(alias_ev)
         if not _is_application_scope_path(
             reference.path
-        ) or not _is_application_scope_path(source_path):
+        ) or not _is_application_scope_path(target_source_path):
             continue
         matching_db_defaults = db_defaults_by_key.get(
-            (source_path, ref_provider, ref_attribute), []
+            (target_source_path, target_provider, ref_attribute), []
         )
         env_fields = settings_env_fields.get(
-            (source_path, ref_provider, ref_attribute), []
+            (target_source_path, target_provider, ref_attribute), []
         )
         eff_engine: str | None = None
         effective_desc = None
-        ev_list = [reference]
         is_default_only = False
         if len(matching_db_defaults) == 1:
             eff_engine, default_ev, default_desc = matching_db_defaults[0]
@@ -2131,7 +2294,7 @@ def _dependency_candidates(
             raw_env = default_desc.get("env")
             if isinstance(raw_env, str):
                 override = _resolve_compose_env_override(
-                    raw_env, expected_engines=db_engines
+                    raw_env, expected_engines=db_engines, consumer_path=reference.path
                 )
                 if override is not None:
                     eff_engine, effective_desc, comp_evs = override
@@ -2140,7 +2303,7 @@ def _dependency_candidates(
         elif len(env_fields) == 1:
             env_var, field_ev = env_fields[0]
             override = _resolve_compose_env_override(
-                env_var, expected_engines=db_engines
+                env_var, expected_engines=db_engines, consumer_path=reference.path
             )
             if override is not None:
                 eff_engine, effective_desc, comp_evs = override
@@ -2183,7 +2346,7 @@ def _dependency_candidates(
         endpoint_inputs.append(
             _EndpointCandidateInput(
                 engine=eff_engine,
-                alias=f"{ref_provider}.{ref_attribute}",
+                alias=f"{target_provider}.{ref_attribute}",
                 path=reference.path,
                 scope=app_scope,
                 desc=effective_desc,
@@ -2191,25 +2354,17 @@ def _dependency_candidates(
                 evidence_ids=mapped_ids,
                 promotion_rule_id="m4.infrastructure.sqlalchemy_database_configuration.v1",
                 is_settings_default=is_default_only,
+                compose_origin=_compose_evidence_origin(ev_list),
+                provider_key=(target_source_path, target_provider, ref_attribute),
             )
         )
 
     if prisma_datasources:
-        import hashlib as _hashlib
-        from posixpath import normpath as _posix_normpath
-
         prisma_imports = [
             imp_ev
             for src_mod, imp_ev in imports
             if src_mod in {"@prisma/client", "prisma"}
         ]
-        compose_eng_by_svc = {
-            ev.metadata.get("scope"): ev.metadata.get("name")
-            for ev in deployments
-            if ev.metadata.get("manifest_type") == "compose_service"
-            and isinstance(ev.metadata.get("scope"), str)
-            and isinstance(ev.metadata.get("name"), str)
-        }
         for ds_ev in sorted(prisma_datasources, key=lambda item: item.evidence_key):
             ds_engine = ds_ev.metadata.get("name")
             if not isinstance(ds_engine, str):
@@ -2247,36 +2402,19 @@ def _dependency_candidates(
             if isinstance(raw_env, str) and raw_env:
                 prisma_desc["env"] = raw_env
             is_default_only = True
-            # Correlate with Compose depends_on only if build context matches ds_root
-            # and target Compose service has the exact same engine.
-            dep_matches: list[tuple[str, IREvidence]] = []
-            for dep_ev in compose_depends_on:
-                dep_svc = dep_ev.metadata.get("name")
-                build_ctx = dep_ev.metadata.get("version")
-                if (
-                    not isinstance(dep_svc, str)
-                    or compose_eng_by_svc.get(dep_svc) != ds_engine
-                ):
-                    continue
-                if isinstance(build_ctx, str) and build_ctx:
-                    comp_dir = (
-                        dep_ev.path.rsplit("/", 1)[0] if "/" in dep_ev.path else ""
-                    )
-                    resolved_ctx = _posix_normpath(
-                        f"{comp_dir}/{build_ctx}" if comp_dir else build_ctx
-                    ).lstrip("./")
-                    if resolved_ctx == ds_root or (
-                        ds_root and resolved_ctx.endswith(f"/{ds_root}")
-                    ):
-                        dep_matches.append((dep_svc, dep_ev))
-            if len(dep_matches) == 1:
-                dep_svc, dep_ev = dep_matches[0]
-                prisma_desc = {
-                    "h": "sha256:"
-                    + _hashlib.sha256(dep_svc.lower().encode("utf-8")).hexdigest()
-                }
-                ev_list.append(dep_ev)
-                is_default_only = False
+            # Compose depends_on describes startup order, not the target of
+            # the datasource URL. Leave its instance unresolved unless a
+            # separately corroborated endpoint mapping is available.
+            if isinstance(raw_env, str) and raw_env:
+                override = _resolve_compose_env_override(
+                    raw_env,
+                    expected_engines={ds_engine},
+                    consumer_path=matching_imps[0].path,
+                )
+                if override is not None:
+                    _, prisma_desc, compose_evidence = override
+                    ev_list.extend(compose_evidence)
+                    is_default_only = False
             mapped_ids = tuple(
                 sorted(
                     {
@@ -2296,6 +2434,7 @@ def _dependency_candidates(
                     evidence_ids=mapped_ids,
                     promotion_rule_id="m4.database.prisma_datasource.v1",
                     is_settings_default=is_default_only,
+                    compose_origin=_compose_evidence_origin(ev_list),
                 )
             )
 
@@ -2310,6 +2449,7 @@ def _dependency_candidates(
             deployments_by_engine_host,
             deployments_by_engine_port,
             compose_app_scopes,
+            ep_item.compose_origin,
         )
         if len(deploys) == 1:
             deploy = deploys[0]
@@ -2349,6 +2489,7 @@ def _dependency_candidates(
             deployments_by_engine_host,
             deployments_by_engine_port,
             compose_app_scopes,
+            ep_item.compose_origin,
         )
         if len(deploys) > 1:
             ambiguous_deploy = True
@@ -2431,7 +2572,11 @@ def _dependency_candidates(
             unresolved_reason = None
         else:
             ns = ("configuration",)
-            anc = (ep_item.path, ep_item.alias, ep_item.engine)
+            anc = (
+                ("provider", *ep_item.provider_key, ep_item.engine)
+                if ep_item.provider_key is not None
+                else (ep_item.path, ep_item.alias, ep_item.engine)
+            )
             name = f"{display} ({ep_item.alias}, configured)"
             status = ArchitectureFactStatus.SUPPORTED
             basis = "configuration_alias"
@@ -2693,7 +2838,9 @@ def _dependency_candidates(
             raw_env = broker_desc.get("env") if isinstance(broker_desc, dict) else None
             if isinstance(raw_env, str):
                 override = _resolve_compose_env_override(
-                    raw_env, expected_engines={"amqp", "amqps", "redis", "rediss"}
+                    raw_env,
+                    expected_engines={"amqp", "amqps", "redis", "rediss"},
+                    consumer_path=reference.path,
                 )
                 if override is not None:
                     protocol, broker_desc, comp_evs = override
@@ -2702,7 +2849,9 @@ def _dependency_candidates(
         elif len(env_fields) == 1:
             env_var, field_ev = env_fields[0]
             override = _resolve_compose_env_override(
-                env_var, expected_engines={"amqp", "amqps", "redis", "rediss"}
+                env_var,
+                expected_engines={"amqp", "amqps", "redis", "rediss"},
+                consumer_path=reference.path,
             )
             if override is not None:
                 protocol, broker_desc, comp_evs = override
@@ -2728,6 +2877,7 @@ def _dependency_candidates(
                 evidence_ids=mapped_broker_ids,
                 promotion_rule_id="m4.infrastructure.celery_settings_default.v1",
                 is_settings_default=is_default_only,
+                compose_origin=_compose_evidence_origin(broker_ev_list),
             )
         )
     for broker_evidence in sorted(
@@ -2786,6 +2936,7 @@ def _dependency_candidates(
             deployments_by_engine_host,
             deployments_by_engine_port,
             compose_app_scopes,
+            b_item.compose_origin,
         )
         if len(deploys) > 1:
             ambiguous_deploy = True

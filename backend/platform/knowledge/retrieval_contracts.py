@@ -551,6 +551,10 @@ class RelationshipView(C3Model):
     target_logical_id: str
     source_id: UUID | None = None
     target_id: UUID | None = None
+    source_name: str | None = None
+    source_kind: str | None = None
+    target_name: str | None = None
+    target_kind: str | None = None
     evidence_references: tuple[str, ...] = ()
 
 

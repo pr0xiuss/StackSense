@@ -12,7 +12,8 @@ import hashlib
 import hmac
 import json
 import time
-from collections.abc import Callable
+import zlib
+from collections.abc import Callable, Sequence
 from typing import Any, cast
 from uuid import UUID
 
@@ -66,6 +67,7 @@ from backend.platform.knowledge.retrieval_contracts import (
     RetrievalCapacityExceededError,
     RetrievalCursorExpiredError,
     RetrievalCursorInvalidError,
+    RetrievalDeadlineExceededError,
     RetrievalGenerationChangedError,
     RetrievalIntegrityFailedError,
     RetrievalInvalidRequestError,
@@ -144,9 +146,12 @@ def encode_c3_cursor(
     }
     raw_json = json.dumps(payload, sort_keys=True, separators=(",", ":"))
     raw_bytes = raw_json.encode("utf-8")
-    sig = hmac.new(secret_key.encode("utf-8"), raw_bytes, hashlib.sha256).digest()
+    wire_bytes = (
+        zlib.compress(raw_bytes, level=9) if len(raw_bytes) > 512 else raw_bytes
+    )
+    sig = hmac.new(secret_key.encode("utf-8"), wire_bytes, hashlib.sha256).digest()
     envelope = {
-        "d": base64.urlsafe_b64encode(raw_bytes).decode("ascii"),
+        "d": base64.urlsafe_b64encode(wire_bytes).decode("ascii"),
         "s": base64.urlsafe_b64encode(sig).decode("ascii"),
     }
     encoded = base64.urlsafe_b64encode(
@@ -205,7 +210,12 @@ def decode_c3_cursor(
         raise RetrievalCursorInvalidError("Cursor HMAC signature verification failed")
 
     try:
-        payload = json.loads(data_bytes, object_pairs_hook=closed_object)
+        json_bytes = (
+            data_bytes
+            if data_bytes.startswith(b"{")
+            else zlib.decompressobj().decompress(data_bytes, 65536)
+        )
+        payload = json.loads(json_bytes, object_pairs_hook=closed_object)
         fields = {
             "v",
             "kid",
@@ -960,30 +970,52 @@ class KnowledgeQueryService(KnowledgeQueryPort):
         elif request.operation == RetrievalOperation.RELATIONSHIPS:
             if not subject or subject.state != ResolutionState.RESOLVED:
                 raise RetrievalNotFoundError("Subject not found")
-            batch, total = canonical.list_relationships(
-                scope.architecture_version_id,
-                scope.project_id,
-                limit=request.limit,
-                offset=position,
-            )
-            for rel in batch:
-                outgoing = rel.source_logical_id == subject.selected_logical_id
-                incoming = rel.target_logical_id == subject.selected_logical_id
-                if (
-                    (request.direction == TraversalDirection.OUTGOING and outgoing)
-                    or (request.direction == TraversalDirection.INCOMING and incoming)
-                    or (
-                        request.direction == TraversalDirection.BOTH
-                        and (outgoing or incoming)
-                    )
-                ):
+            more = False
+            pages_scanned = 0
+            while (
+                len(relationships) < request.limit and pages_scanned < p.max_chain_pages
+            ):
+                batch, total = canonical.list_relationships(
+                    scope.architecture_version_id,
+                    scope.project_id,
+                    limit=p.canonical_page_size,
+                    offset=position,
+                )
+                pages_scanned += 1
+                if not batch:
+                    more = False
+                    break
+                for rel in batch:
+                    position += 1
+                    outgoing = rel.source_logical_id == subject.selected_logical_id
+                    incoming = rel.target_logical_id == subject.selected_logical_id
                     if (
-                        not request.relationship_kinds
-                        or rel.kind in request.relationship_kinds
+                        (request.direction == TraversalDirection.OUTGOING and outgoing)
+                        or (
+                            request.direction == TraversalDirection.INCOMING
+                            and incoming
+                        )
+                        or (
+                            request.direction == TraversalDirection.BOTH
+                            and (outgoing or incoming)
+                        )
                     ):
-                        relationships.append(rel)
-            next_position = position + len(batch)
-            more = next_position < total
+                        if (
+                            not request.relationship_kinds
+                            or rel.kind in request.relationship_kinds
+                        ):
+                            relationships.append(rel)
+                            if len(relationships) >= request.limit:
+                                break
+                if position >= total:
+                    more = False
+                    break
+                if len(relationships) >= request.limit:
+                    more = position < total
+                    break
+            else:
+                more = position < total if pages_scanned > 0 else False
+            next_position = position
         elif request.operation == RetrievalOperation.EVIDENCE:
             refs: set[str] | None = None
             selectors = (
@@ -1027,20 +1059,66 @@ class KnowledgeQueryService(KnowledgeQueryPort):
                     if hasattr(item, "evidence_references")
                     else {item.logical_id}
                 )
-            evidence_batch, total = canonical.list_evidence(
-                scope.architecture_version_id,
-                scope.project_id,
-                limit=request.limit,
-                offset=position,
-            )
-            evidence.extend(
-                ev
-                for ev in evidence_batch
-                if (refs is None or ev.logical_id in refs)
-                and (not request.evidence_ids or ev.record_id in request.evidence_ids)
-            )
-            next_position = position + len(evidence_batch)
-            more = next_position < total
+            single_entity_id: UUID | None = None
+            if request.evidence_entity_ids and len(request.evidence_entity_ids) == 1:
+                single_entity_id = request.evidence_entity_ids[0]
+            elif (
+                subject
+                and subject.state == ResolutionState.RESOLVED
+                and request.subject
+                and request.subject.record_kind == "entity"
+                and subject.selected_id is not None
+            ):
+                single_entity_id = subject.selected_id
+
+            more = False
+            pages_scanned = 0
+            while len(evidence) < request.limit and pages_scanned < p.max_chain_pages:
+                if single_entity_id is not None:
+                    try:
+                        evidence_batch, total = canonical.list_evidence(
+                            scope.architecture_version_id,
+                            scope.project_id,
+                            limit=p.canonical_page_size,
+                            offset=position,
+                            entity_id=single_entity_id,
+                        )
+                    except TypeError:
+                        single_entity_id = None
+                        evidence_batch, total = canonical.list_evidence(
+                            scope.architecture_version_id,
+                            scope.project_id,
+                            limit=p.canonical_page_size,
+                            offset=position,
+                        )
+                else:
+                    evidence_batch, total = canonical.list_evidence(
+                        scope.architecture_version_id,
+                        scope.project_id,
+                        limit=p.canonical_page_size,
+                        offset=position,
+                    )
+                pages_scanned += 1
+                if not evidence_batch:
+                    more = False
+                    break
+                for ev in evidence_batch:
+                    position += 1
+                    if (refs is None or ev.logical_id in refs) and (
+                        not request.evidence_ids or ev.record_id in request.evidence_ids
+                    ):
+                        evidence.append(ev)
+                        if len(evidence) >= request.limit:
+                            break
+                if position >= total:
+                    more = False
+                    break
+                if len(evidence) >= request.limit:
+                    more = position < total
+                    break
+            else:
+                more = position < total if pages_scanned > 0 else False
+            next_position = position
         else:
             if not subject or subject.state != ResolutionState.RESOLVED:
                 raise RetrievalNotFoundError("Subject not found")
@@ -1138,24 +1216,72 @@ class KnowledgeQueryService(KnowledgeQueryPort):
                 if result.truncated:
                     outcome = RetrievalOutcome.PARTIAL
             by_uuid = {}
+            if len(nodes) > 4:
+                needed_node_ids = {n.architecture_entity_id for n in nodes}
+                offset = 0
+                pages = 0
+                while needed_node_ids and pages < p.max_chain_pages:
+                    ent_batch, total_ents = canonical.list_entities(
+                        scope.architecture_version_id,
+                        scope.project_id,
+                        limit=p.canonical_page_size,
+                        offset=offset,
+                    )
+                    pages += 1
+                    if not ent_batch:
+                        break
+                    for ent in ent_batch:
+                        if ent.record_id in needed_node_ids:
+                            by_uuid[ent.record_id] = ent
+                            needed_node_ids.discard(ent.record_id)
+                    offset += len(ent_batch)
+                    if offset >= total_ents:
+                        break
             for node in nodes:
-                fact = canonical.get_entity(
-                    scope.architecture_version_id,
-                    node.architecture_entity_id,
-                    scope.project_id,
-                )
+                fact = by_uuid.get(node.architecture_entity_id)
+                if fact is None:
+                    fact = canonical.get_entity(
+                        scope.architecture_version_id,
+                        node.architecture_entity_id,
+                        scope.project_id,
+                    )
                 if fact is None or fact.logical_id != node.logical_id:
                     raise RetrievalIntegrityFailedError(
                         "Projected entity identity mismatch"
                     )
                 by_uuid[fact.record_id] = fact
             facts.extend(by_uuid.values())
-            for edge in edges:
-                graph_rel = resolve_record(
-                    SubjectSelector.from_record_id(
-                        "relationship", edge.architecture_relationship_id
+
+            rel_by_uuid: dict[Any, Any] = {}
+            if len(edges) > 4:
+                needed_rel_ids = {e.architecture_relationship_id for e in edges}
+                offset = 0
+                pages = 0
+                while needed_rel_ids and pages < p.max_chain_pages:
+                    rel_batch, total_rels = canonical.list_relationships(
+                        scope.architecture_version_id,
+                        scope.project_id,
+                        limit=p.canonical_page_size,
+                        offset=offset,
                     )
-                )
+                    pages += 1
+                    if not rel_batch:
+                        break
+                    for rel_item in rel_batch:
+                        if rel_item.record_id in needed_rel_ids:
+                            rel_by_uuid[rel_item.record_id] = rel_item
+                            needed_rel_ids.discard(rel_item.record_id)
+                    offset += len(rel_batch)
+                    if offset >= total_rels:
+                        break
+            for edge in edges:
+                graph_rel = rel_by_uuid.get(edge.architecture_relationship_id)
+                if graph_rel is None:
+                    graph_rel = resolve_record(
+                        SubjectSelector.from_record_id(
+                            "relationship", edge.architecture_relationship_id
+                        )
+                    )
                 if (
                     graph_rel is None
                     or graph_rel.logical_id != edge.logical_id
@@ -1211,6 +1337,9 @@ class KnowledgeQueryService(KnowledgeQueryPort):
             if count > maximum:
                 raise RetrievalCapacityExceededError("Selected result budget exceeded")
         state.update(pos=next_position, upc=upstream, has_more=more)
+        enriched_rels = self._enrich_relationships(
+            relationships, facts, canonical, scope, budget, p
+        )
         return KnowledgeQueryResponse(
             scope=scope,
             operation=request.operation,
@@ -1218,7 +1347,7 @@ class KnowledgeQueryService(KnowledgeQueryPort):
             resolved_subject=subject,
             resolved_target=target,
             facts=tuple(facts),
-            relationships=tuple(relationships),
+            relationships=tuple(enriched_rels),
             evidence=tuple(evidence),
             unresolved=tuple(unresolved),
             conflicts=tuple(conflicts),
@@ -1245,6 +1374,64 @@ class KnowledgeQueryService(KnowledgeQueryPort):
                 truncated=more or outcome == RetrievalOutcome.PARTIAL,
             ),
         )
+
+    @staticmethod
+    def _enrich_relationships(
+        relationships: Sequence[RelationshipView],
+        facts: Sequence[CanonicalFactView],
+        canonical: Any,
+        scope: RetrievalScope,
+        budget: RetrievalBudget,
+        policy: RetrievalPolicy,
+    ) -> list[RelationshipView]:
+        """Populate human-readable source/target names and kinds when budget permits."""
+        if not relationships:
+            return []
+        entity_map: dict[str, tuple[str, str]] = {
+            f.logical_id: (f.name, f.kind) for f in facts
+        }
+        missing: set[str] = set()
+        for rel in relationships:
+            if rel.source_logical_id not in entity_map and not rel.source_name:
+                missing.add(rel.source_logical_id)
+            if rel.target_logical_id not in entity_map and not rel.target_name:
+                missing.add(rel.target_logical_id)
+        if missing and budget.calls + 10 <= policy.max_source_calls:
+            offset = 0
+            pages = 0
+            try:
+                while missing and pages < policy.max_chain_pages:
+                    batch, total = canonical.list_entities(
+                        scope.architecture_version_id,
+                        scope.project_id,
+                        limit=policy.canonical_page_size,
+                        offset=offset,
+                    )
+                    pages += 1
+                    if not batch:
+                        break
+                    for ent in batch:
+                        if ent.logical_id in missing:
+                            entity_map[ent.logical_id] = (ent.name, ent.kind)
+                            missing.discard(ent.logical_id)
+                    offset += len(batch)
+                    if offset >= total:
+                        break
+            except RetrievalCapacityExceededError, RetrievalDeadlineExceededError:
+                pass
+        enriched: list[RelationshipView] = []
+        for rel in relationships:
+            src_info = entity_map.get(rel.source_logical_id)
+            tgt_info = entity_map.get(rel.target_logical_id)
+            updates: dict[str, Any] = {}
+            if src_info and not rel.source_name:
+                updates["source_name"] = src_info[0]
+                updates["source_kind"] = src_info[1]
+            if tgt_info and not rel.target_name:
+                updates["target_name"] = tgt_info[0]
+                updates["target_kind"] = tgt_info[1]
+            enriched.append(rel.model_copy(update=updates) if updates else rel)
+        return enriched
 
     def _finish(
         self,
@@ -1588,7 +1775,14 @@ class KnowledgeQueryService(KnowledgeQueryPort):
                     "Required context source did not participate"
                 )
             facts = [f for r in results for f in r.facts]
-            rels = [r for result in results for r in result.relationships]
+            rels = self._enrich_relationships(
+                [r for result in results for r in result.relationships],
+                facts,
+                calls,
+                scope,
+                budget,
+                self._policy,
+            )
             planned = EvidencePlanner(
                 cast(CanonicalReadPort, calls), self._policy
             ).plan_evidence(

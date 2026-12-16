@@ -35,6 +35,7 @@ from backend.platform.diagrams.contracts import (
     DiagramEdge,
     DiagramGroup,
     DiagramNode,
+    DiagramPresentation,
     DiagramSpec,
     DiagramViewRequest,
     EntityRef,
@@ -53,10 +54,15 @@ from backend.platform.diagrams.contracts import (
     ViewDefinition,
 )
 from backend.platform.diagrams.model import (
+    canonical_bytes,
     digest,
     normalize_sets,
     template_rules,
     visual_id,
+)
+from backend.platform.diagrams.presentation import (
+    PRESENTATION_VERSION,
+    build_presentation,
 )
 from backend.platform.diagrams.query import (
     DiagramInput,
@@ -163,6 +169,7 @@ def _scc(
 class BuiltDiagram:
     spec: DiagramSpec
     catalog: MembershipCatalog
+    presentation: DiagramPresentation
 
 
 class _Build:
@@ -267,10 +274,12 @@ class _Build:
         self.selected = self._select()
         self.profile = SemanticProfile(
             template_version="1.0.0",
-            builder_version="1.0.0",
+            builder_version="1.1.0",
             selection_version="1.0.0",
             identity_version="1.0.0",
-            fingerprint=rules.fingerprint(limits.semantic_selection_policy()),
+            fingerprint=hashlib.sha256(
+                f"{rules.fingerprint(limits.semantic_selection_policy())}:presentation:{PRESENTATION_VERSION}".encode()
+            ).hexdigest(),
         )
         seed = dict(
             root_ids=self.refs(self.by_id[x] for x in r.root_ids),
@@ -311,6 +320,33 @@ class _Build:
         return tuple(
             sorted((self.entities[k].record for k in keys), key=lambda x: str(x.id))
         )
+
+    def _display_names(self) -> dict[str, str]:
+        """Qualify ambiguous source labels without merging canonical entities."""
+        by_label: dict[tuple[Kind, str], list[str]] = defaultdict(list)
+        for key in self.selected:
+            entity = self.entities[key]
+            by_label[(entity.kind, entity.name)].append(key)
+
+        result = {key: self.entities[key].name for key in self.selected}
+        for keys in by_label.values():
+            if len(keys) < 2:
+                continue
+            paths = {
+                key: (self.entities[key].qualified_name or "").split("/")
+                for key in keys
+            }
+            max_depth = max((len(parts) for parts in paths.values()), default=0)
+            for depth in range(2, max_depth + 1):
+                suffixes = {key: "/".join(paths[key][-depth:]) for key in keys}
+                if all(suffixes.values()) and len(set(suffixes.values())) == len(keys):
+                    result.update(suffixes)
+                    break
+            else:
+                for key in keys:
+                    entity = self.entities[key]
+                    result[key] = f"{entity.name} · {str(entity.record.id)[:8]}"
+        return result
 
     def _owners(self, components: tuple[tuple[str, ...], ...]) -> dict[str, str | None]:
         """Containment condensation; at most two owners suffice to flag ambiguity."""
@@ -366,12 +402,7 @@ class _Build:
                 for key in (a, b):
                     boundary = (
                         edge.kind in (Rel.EXPOSES, Rel.ROUTES_TO)
-                        or self.owners[key] is None
-                        or (
-                            self.owners[a] is not None
-                            and self.owners[b] is not None
-                            and self.owners[a] != self.owners[b]
-                        )
+                        or self.owners[a] != self.owners[b]
                     )
                     if boundary and self.entities[key].kind in rules.conditional_kinds:
                         core.add(key)
@@ -498,7 +529,16 @@ class _Build:
                     if self.template == Template.DEPENDENCY
                     else self.entities.keys()
                 ),
-                key=lambda k: self.entities[k].record.logical_id.encode(),
+                key=(
+                    (
+                        lambda k: (
+                            1 if self.entities[k].kind in DETAIL else 0,
+                            self.entities[k].record.logical_id.encode(),
+                        )
+                    )
+                    if self.template == Template.COMPONENT
+                    else (lambda k: self.entities[k].record.logical_id.encode())
+                ),
             )
             if depth < r.depth:
                 queue.extend(
@@ -528,6 +568,53 @@ class _Build:
             for key in sorted(linked - selected, key=lambda k: _key(self.entities[k])):
                 if len(selected) < self.limits.max_nodes:
                     selected.add(key)
+        if self.template == Template.COMPONENT and not self.required and r.depth >= 2:
+            component_apps = {
+                key for key in selected if self.entities[key].kind in APPS
+            }
+            component_roles = sorted(
+                (
+                    key
+                    for key in self.eligible
+                    if self.entities[key].kind
+                    in (
+                        Kind.ENDPOINT,
+                        Kind.CONTROLLER,
+                        Kind.SERVICE,
+                        Kind.WORKER,
+                        Kind.DATA_REPOSITORY,
+                    )
+                    and self.owners[key] in component_apps
+                ),
+                key=lambda k: _key(self.entities[k]),
+            )
+            for key in component_roles:
+                if key not in selected:
+                    if len(selected) < self.limits.max_nodes:
+                        selected.add(key)
+                    else:
+                        self.omit(self.entities[key].record, "scene_budget")
+        if self.template == Template.OVERVIEW:
+            # Application fan-out is bounded during traversal. Always retain
+            # directly owned services and workers for the high-level summary,
+            # then present their canonical membership as role groups rather
+            # than allowing traversal order to drop those architecture layers.
+            overview_apps = {key for key in selected if self.entities[key].kind in APPS}
+            overview_roles = sorted(
+                (
+                    key
+                    for key in self.eligible
+                    if self.entities[key].kind in (Kind.SERVICE, Kind.WORKER)
+                    and self.parents[key] & overview_apps
+                ),
+                key=lambda k: _key(self.entities[k]),
+            )
+            for key in overview_roles:
+                if key not in selected:
+                    if len(selected) < self.limits.max_nodes:
+                        selected.add(key)
+                    else:
+                        self.omit(self.entities[key].record, "scene_budget")
         # Disconnected eligible records are roots only in default views. Cyclic
         # dependency components may have canonical parents outside this view.
         for key, entity in self.entities.items():
@@ -550,9 +637,45 @@ class _Build:
                 )
         return selected
 
-    def finish(self) -> BuiltDiagram:
+    def finish(
+        self,
+        *,
+        precomputed_groups: (
+            tuple[
+                list[DiagramGroup],
+                list[GroupMembership],
+                dict[str, str],
+                dict[str, str],
+                tuple[tuple[str, ...], ...],
+            ]
+            | None
+        ) = None,
+        precomputed_rel_groups: (
+            list[tuple[str, str, tuple[SourceRelationship, ...]]] | None
+        ) = None,
+    ) -> BuiltDiagram:
         self.check()
-        groups, memberships, node_groups, mapped, cycles = self._groups()
+        groups, memberships, node_groups, mapped, cycles = (
+            precomputed_groups if precomputed_groups is not None else self._groups()
+        )
+        presentation_members = {
+            ref.logical_id
+            for group, membership in zip(groups, memberships, strict=True)
+            if group.kind in ("presentation_layer", "canonical_container")
+            for ref in membership.members
+            if (
+                group.kind == "presentation_layer"
+                or group.container is not None
+                and ref.logical_id == group.container.logical_id
+            )
+        }
+        if self.template == Template.OVERVIEW:
+            canonical_group_ids = {
+                group.id for group in groups if group.kind == "canonical_container"
+            }
+            presentation_members.update(
+                key for key in self.selected if mapped.get(key) in canonical_group_ids
+            )
         wanted: set[str] = set()
         annotations: list[Annotation] = []
 
@@ -570,17 +693,23 @@ class _Build:
             {p.record.id for p in self.data.evidence}
         ) != len(self.data.evidence):
             raise ValueError("diagram_integrity_error")
+        display_names = self._display_names()
         nodes = []
         for key in sorted(self.selected):
             self.check()
             entity = self.entities[key]
-            if key in self.selected:
+            if key in self.selected and key not in presentation_members:
                 nodes.append(
                     DiagramNode(
                         id=mapped[key],
                         entity=entity.record,
                         kind=entity.kind,
                         name=entity.name,
+                        display_name=(
+                            display_names[key]
+                            if display_names[key] != entity.name
+                            else None
+                        ),
                         namespace=entity.namespace,
                         status=entity.status,
                         evidence=evidence(entity.evidence_ids),
@@ -590,7 +719,11 @@ class _Build:
                 )
         edges: list[DiagramEdge] = []
         represented: set[str] = set()
-        for a, b, relations in self.relationship_groups(mapped):
+        for a, b, relations in (
+            precomputed_rel_groups
+            if precomputed_rel_groups is not None
+            else self.relationship_groups(mapped, groups)
+        ):
             self.check()
             members = tuple(
                 RelationshipMember(
@@ -612,7 +745,7 @@ class _Build:
                     source_visual_id=a,
                     target_visual_id=b,
                     members=members,
-                    label=LABELS[relations[0].kind],
+                    label=self.presentation_edge_label(relations[0]),
                     bundle=len(members) > 1,
                 )
             )
@@ -816,7 +949,26 @@ class _Build:
         self.check()
         DiagramValidator(self.limits).semantic(spec, catalog, source=self.data)
         self.check()
-        return BuiltDiagram(spec, catalog)
+        application_groups = {
+            group.container.logical_id: group.id
+            for group in groups
+            if group.kind == "canonical_container"
+            and group.container is not None
+            and self.entities[group.container.logical_id].kind in APPS
+        }
+        owners = {key: owner for key, owner in self.owners.items()}
+        labels = {
+            edge.record.logical_id: self.presentation_edge_label(edge)
+            for edge in self.data.relationships
+            if edge.kind in self.allowed and self._flow_eligible(edge)
+        }
+        presentation = build_presentation(
+            spec,
+            labels,
+            entity_owners=owners,
+            application_groups=application_groups,
+        )
+        return BuiltDiagram(spec, catalog, presentation)
 
     def _groups(
         self,
@@ -863,9 +1015,8 @@ class _Build:
                 if key in self.cyclic:
                     continue
                 if (
-                    self.template != Template.COMPONENT
-                    and self.entities[key].kind not in APPS
-                ):
+                    self.template != Template.COMPONENT or not self.required
+                ) and self.entities[key].kind not in APPS:
                     continue
                 if not self.children[key]:
                     continue
@@ -967,8 +1118,224 @@ class _Build:
             else:
                 for key in member_keys:
                     node_groups[key] = identity
+
+        # Compact architectural roles into presentation-only nodes. The group
+        # catalog retains each canonical entity; edges below are remapped only
+        # at their visual endpoints and keep their original relationship refs,
+        # source/target direction, status, and evidence.
+        role_labels = {
+            Kind.ENDPOINT: "Endpoints",
+            Kind.CONTROLLER: "Controllers",
+            Kind.SERVICE: "Services",
+            Kind.WORKER: "Workers",
+            Kind.DATA_REPOSITORY: "Repositories",
+            Kind.COMPONENT: "Components",
+            Kind.MODULE: "Modules",
+        }
+        exposed_orphan_owners: dict[str, str] = {}
+        if self.template == Template.OVERVIEW:
+            # A unique EXPOSES edge lets an orphaned route be folded into its
+            # application's boundary without inflating the canonically owned
+            # Endpoints role group. It remains an endpoint relationship member
+            # and is never assigned fabricated containment ownership.
+            exposed_by: dict[str, set[str]] = defaultdict(set)
+            for edge in self.data.relationships:
+                if (
+                    edge.kind == Rel.EXPOSES
+                    and edge.source_logical_id in self.entities
+                    and self.entities[edge.source_logical_id].kind in APPS
+                    and edge.target_logical_id in self.entities
+                    and self.entities[edge.target_logical_id].kind == Kind.ENDPOINT
+                    and self.owners[edge.target_logical_id] is None
+                ):
+                    exposed_by[edge.target_logical_id].add(edge.source_logical_id)
+            for key, applications in exposed_by.items():
+                if len(applications) == 1:
+                    exposed_orphan_owners[key] = next(iter(applications))
+        presentation: dict[tuple[str, Kind], list[str]] = defaultdict(list)
+        for key in sorted(
+            selected, key=lambda value: self.entities[value].record.logical_id.encode()
+        ):
+            kind = self.entities[key].kind
+            owner = self.owners[key]
+            grouped_kinds = {
+                Template.OVERVIEW: {
+                    Kind.ENDPOINT,
+                    Kind.CONTROLLER,
+                    Kind.SERVICE,
+                    Kind.WORKER,
+                },
+                Template.COMPONENT: (
+                    set(role_labels) if not self.required else {Kind.ENDPOINT}
+                ),
+                Template.DEPENDENCY: {
+                    Kind.ENDPOINT,
+                    Kind.SERVICE,
+                    Kind.WORKER,
+                },
+                Template.DATA_FLOW: {
+                    Kind.ENDPOINT,
+                    Kind.CONTROLLER,
+                    Kind.SERVICE,
+                    Kind.WORKER,
+                },
+            }[self.template]
+            if kind in grouped_kinds and owner is not None:
+                presentation[(owner, kind)].append(key)
+        for (owner, kind), role_member_keys in sorted(
+            presentation.items(),
+            key=lambda item: (item[0][0].encode(), item[0][1].value),
+        ):
+            if self.template == Template.COMPONENT and len(role_member_keys) <= 1:
+                continue
+            if (
+                len(groups) >= self.limits.max_groups
+                or sum(len(group.members) for group in memberships)
+                + len(role_member_keys)
+                > self.limits.max_group_members
+            ):
+                self.group_omissions.extend(self.refs(role_member_keys))
+                self.group_omission_count += 1
+                continue
+            refs = self.refs(role_member_keys)
+            label = role_labels[kind]
+            rule = "presentation_role_owner_v1"
+            role_parent_group_id = group_for.get(owner) if owner is not None else None
+            identity = visual_id(
+                "group", (self.diagram_id, "presentation_layer", rule, None, refs)
+            )
+            groups.append(
+                DiagramGroup(
+                    id=identity,
+                    kind="presentation_layer",
+                    label=f"{label} · {len(refs)}",
+                    container=None,
+                    parent_group_id=role_parent_group_id,
+                    visible_member_ids=(),
+                    membership_count=len(refs),
+                    collapsed_default=False,
+                    rule=rule,
+                )
+            )
+            memberships.append(GroupMembership(group_id=identity, members=refs))
+            for key in role_member_keys:
+                mapped[key] = identity
+                node_groups[key] = identity
+
+        connected_entities = {
+            key
+            for edge in self.data.relationships
+            if edge.kind in self.allowed
+            and edge.kind != Rel.CONTAINS
+            and self._flow_eligible(edge)
+            and edge.source_logical_id in selected
+            and edge.target_logical_id in selected
+            for key in (edge.source_logical_id, edge.target_logical_id)
+        }
+        unconnected = tuple(
+            sorted(
+                (
+                    key
+                    for key in selected
+                    if self.entities[key].kind in (PERSISTENCE | EXTERNAL)
+                    and key not in connected_entities
+                ),
+                key=lambda key: self.entities[key].record.logical_id.encode(),
+            )
+        )
+        if unconnected and len(groups) < self.limits.max_groups:
+            refs = self.refs(unconnected)
+            if (
+                sum(len(group.members) for group in memberships) + len(refs)
+                <= self.limits.max_group_members
+            ):
+                label = f"Unconnected declarations · {len(refs)}"
+                rule = "presentation_unconnected_v1"
+                identity = visual_id(
+                    "group", (self.diagram_id, "presentation_layer", rule, None, refs)
+                )
+                groups.append(
+                    DiagramGroup(
+                        id=identity,
+                        kind="presentation_layer",
+                        label=label,
+                        container=None,
+                        parent_group_id=None,
+                        visible_member_ids=(),
+                        membership_count=len(refs),
+                        collapsed_default=False,
+                        rule=rule,
+                    )
+                )
+                memberships.append(GroupMembership(group_id=identity, members=refs))
+                for key in unconnected:
+                    mapped[key] = identity
+                    node_groups[key] = identity
+            else:
+                self.group_omissions.extend(self.refs(unconnected))
+                self.group_omission_count += 1
+        elif unconnected:
+            self.group_omissions.extend(self.refs(unconnected))
+            self.group_omission_count += 1
+        presentation_keys = {
+            ref.logical_id
+            for group, membership in zip(groups, memberships, strict=True)
+            if group.kind in ("presentation_layer", "canonical_container")
+            for ref in membership.members
+            if group.kind == "presentation_layer"
+            or group.container is not None
+            and ref.logical_id == group.container.logical_id
+        }
+        if self.template == Template.OVERVIEW:
+            # The System Overview is the compact architecture summary from the
+            # original overview canvas: retain app boundaries, role groups,
+            # major runtime/infrastructure nodes, and cross-boundary links;
+            # fold implementation-detail entities into their owning app.
+            # They remain in the canonical container membership catalog and
+            # in relationship members/evidence, but are not individual cards.
+            overview_major_kinds = (
+                APPS
+                | PERSISTENCE
+                | EXTERNAL
+                | {
+                    Kind.SERVICE,
+                    Kind.WORKER,
+                }
+            )
+            overview_role_kinds = {
+                Kind.ENDPOINT,
+                Kind.CONTROLLER,
+                Kind.SERVICE,
+                Kind.WORKER,
+            }
+            for key in selected:
+                owner = self.owners[key]
+                owner_group = group_for.get(owner) if owner is not None else None
+                if (
+                    owner_group is None
+                    and key in exposed_orphan_owners
+                    and self.entities[key].kind == Kind.ENDPOINT
+                ):
+                    owner_group = group_for.get(exposed_orphan_owners[key])
+                    if owner_group is not None:
+                        mapped[key] = owner_group
+                        presentation_keys.add(key)
+                        continue
+                if (
+                    owner_group is not None
+                    and self.entities[key].kind not in overview_major_kinds
+                    and self.entities[key].kind not in overview_role_kinds
+                ):
+                    mapped[key] = owner_group
+                    presentation_keys.add(key)
+        for container, group_id in group_for.items():
+            if container in selected:
+                mapped[container] = group_id
+
         if self.template != Template.DEPENDENCY:
             for key in selected:
+                if key in presentation_keys:
+                    continue
                 current = key
                 visited = {key}
                 while self.parents[current] and current not in self.cyclic:
@@ -984,17 +1351,22 @@ class _Build:
                             node_groups[key] = group_for[parent]
                             break
                     current = parent
-            for membership in memberships:
+            for group, membership in zip(groups, memberships, strict=True):
                 # Hidden canonical members can map to a real container only;
                 # represented edges retain the underlying actual endpoints.
                 for ref in membership.members:
-                    if ref.logical_id not in mapped:
+                    if (
+                        ref.logical_id not in mapped
+                        and group.kind != "presentation_layer"
+                    ):
                         mapped[ref.logical_id] = membership.group_id
         group_parents = {key: node_groups.get(key) for key in group_for}
         node_groups.update(group_for)
         for i, group in enumerate(groups):
             container = group.container.logical_id if group.container else None
-            parent_group = group_parents.get(container) if container else None
+            parent_group = (
+                group_parents.get(container) if container else group.parent_group_id
+            )
             visible = {
                 mapped[k] for k, owner in node_groups.items() if owner == group.id
             }
@@ -1013,9 +1385,21 @@ class _Build:
         return groups, memberships, node_groups, mapped, cycles
 
     def relationship_groups(
-        self, mapped: Mapping[str, str]
+        self,
+        mapped: Mapping[str, str],
+        groups: Iterable[DiagramGroup] = (),
     ) -> list[tuple[str, str, tuple[SourceRelationship, ...]]]:
         """Select whole homogeneous bundles in canonical kind/endpoint order."""
+        application_groups = {
+            group.container.logical_id: group.id
+            for group in groups
+            if group.kind == "canonical_container" and group.container is not None
+        }
+        compound_templates = {
+            Template.OVERVIEW,
+            Template.COMPONENT,
+            Template.DATA_FLOW,
+        }
         bundles: dict[tuple[str, str, str, str], list[SourceRelationship]] = (
             defaultdict(list)
         )
@@ -1030,9 +1414,20 @@ class _Build:
         )
         for edge in ordered:
             self.check()
-            a, b = mapped.get(edge.source_logical_id), mapped.get(
-                edge.target_logical_id
+            source_owner = self.owners[edge.source_logical_id]
+            target_owner = self.owners[edge.target_logical_id]
+            a, b = (
+                mapped.get(edge.source_logical_id),
+                mapped.get(edge.target_logical_id),
             )
+            # Match the former compound-canvas projection for cross-boundary
+            # relationships. The edge members below retain the exact original
+            # canonical endpoints, direction, status, and evidence.
+            if self.template in compound_templates and source_owner != target_owner:
+                if source_owner in application_groups:
+                    a = application_groups[source_owner]
+                if target_owner in application_groups:
+                    b = application_groups[target_owner]
             if edge.kind not in self.allowed or not self._flow_eligible(edge):
                 self.omit(
                     edge.record,
@@ -1051,7 +1446,7 @@ class _Build:
                 self.omit(edge.record, "collapsed")
             else:
                 bundles[(a, b, edge.kind, edge.status)].append(edge)
-        groups: list[tuple[str, str, tuple[SourceRelationship, ...]]] = []
+        grouped_edges: list[tuple[str, str, tuple[SourceRelationship, ...]]] = []
         retained = 0
         neighbors: dict[str, set[str]] = defaultdict(set)
         for (a, b, _, _), relations in sorted(
@@ -1065,7 +1460,7 @@ class _Build:
         ):
             self.check()
             if (
-                len(groups) >= self.limits.max_edges
+                len(grouped_edges) >= self.limits.max_edges
                 or retained + len(relations) > self.limits.max_relationship_members
                 or (
                     b not in neighbors[a]
@@ -1075,12 +1470,58 @@ class _Build:
                 for edge in relations:
                     self.omit(edge.record, "scene_budget")
                 continue
-            groups.append(
+            grouped_edges.append(
                 (a, b, tuple(sorted(relations, key=lambda e: str(e.record.id))))
             )
             retained += len(relations)
             neighbors[a].add(b)
-        return groups
+        return grouped_edges
+
+    def presentation_edge_label(self, edge: SourceRelationship) -> str:
+        source = self.entities[edge.source_logical_id]
+        target = self.entities[edge.target_logical_id]
+        target_name = target.name.lower()
+        if edge.kind == Rel.PERSISTS_TO:
+            if any(token in target_name for token in ("elastic", "opensearch", "solr")):
+                return "indexes results"
+            return "writes data"
+        if edge.kind == Rel.PRODUCES:
+            return "enqueues task"
+        if edge.kind == Rel.CONSUMES:
+            return "consumes from queue"
+        if edge.kind == Rel.CALLS:
+            return "invokes"
+        if edge.kind == Rel.ROUTES_TO:
+            return "routes request"
+        if edge.kind == Rel.CONNECTS_TO:
+            return "connectivity only"
+        if edge.kind == Rel.DEPENDS_ON:
+            if source.kind in APPS and target.kind in APPS:
+                return "calls API"
+            if target.kind == Kind.DATABASE:
+                if any(
+                    token in target_name for token in ("elastic", "opensearch", "solr")
+                ):
+                    return "search index"
+                return "database access"
+            if target.kind in EXTERNAL:
+                if any(
+                    token in target_name
+                    for token in ("s3", "blob", "bucket", "storage", "gcs", "minio")
+                ):
+                    return "object storage"
+                return "external service"
+            if target.kind == Kind.QUEUE:
+                return "uses queue"
+            if target.kind == Kind.MESSAGE_BROKER:
+                return "broker connection"
+            if target.kind == Kind.CONTROLLER:
+                return "routes to controller"
+            if target.kind == Kind.SERVICE:
+                return "calls service"
+            if target.kind == Kind.WORKER:
+                return "dispatches worker"
+        return LABELS[edge.kind]
 
     def _counts(
         self,
@@ -1290,7 +1731,7 @@ def build_from_source(
         records: list[SourceRecord] = []
         for row in source.scan(collection, scope, budget):
             count += 1
-            size += len(row.to_bytes())
+            size += len(canonical_bytes(row))
             _cap(count, budget.limits.max_retained_records)
             _cap(size, budget.limits.max_retained_bytes)
             records.append(row)
@@ -1308,42 +1749,76 @@ def build_from_source(
     plan = _Build(data, template, budget.limits, request, budget.check)
     # Select first; do not retain evidence for every repository relationship.
     # Both phases use the same pure selection/bundle rules, including caps.
-    _, _, _, mapped, _ = plan._groups()
+    group_state = plan._groups()
+    groups, _, _, mapped, _ = group_state
+    rel_groups = plan.relationship_groups(mapped, groups)
     keys = {
         k
         for e in data.entities
         if e.record.logical_id in plan.selected
         for k in e.evidence_ids
     }
-    keys.update(
-        k
-        for _, _, group in plan.relationship_groups(mapped)
-        for e in group
-        for k in e.evidence_ids
-    )
+    keys.update(k for _, _, group in rel_groups for e in group for k in e.evidence_ids)
     for unresolved in data.unresolved:
         keys.update(unresolved.evidence_ids)
     for conflict in data.conflicts:
         keys.update(conflict.evidence_ids)
-    evidence = []
-    total = 0
-    for row in source.scan("evidence", scope, budget):
-        total += 1
-        if not isinstance(row, EvidenceProvenance):
-            raise ValueError("diagram_integrity_error")
-        if row.record.logical_id in keys:
+    scan_ref = getattr(source, "scan_referenced_evidence", None)
+    if callable(scan_ref):
+        total, evidence = scan_ref(scope, keys, budget)
+        for row in evidence:
             count += 1
-            size += len(row.to_bytes())
+            size += len(canonical_bytes(row))
             _cap(count, budget.limits.max_retained_records)
             _cap(size, budget.limits.max_retained_bytes)
-            evidence.append(row)
+    else:
+        evidence_list: list[EvidenceProvenance] = []
+        total = 0
+        for row in source.scan("evidence", scope, budget):
+            total += 1
+            if not isinstance(row, EvidenceProvenance):
+                raise ValueError("diagram_integrity_error")
+            if row.record.logical_id in keys:
+                count += 1
+                size += len(canonical_bytes(row))
+                _cap(count, budget.limits.max_retained_records)
+                _cap(size, budget.limits.max_retained_bytes)
+                evidence_list.append(row)
+        evidence = tuple(evidence_list)
     if source.header(scope, budget) != completeness:
         raise ValueError("diagram_integrity_error")
-    final = data.model_copy(
-        update={"evidence": tuple(evidence), "evidence_total": total}
-    )
-    result = BUILDERS[template].build(
-        final, budget.limits, request, checkpoint=budget.check
+    if total < len(evidence):
+        raise ValueError("diagram_integrity_error")
+    for actual, expected in (
+        (len(data.entities), completeness.architecture_entities),
+        (len(data.relationships), completeness.architecture_relationships),
+        (len(data.unresolved), completeness.architecture_unresolved_relationships),
+        (len(data.conflicts), completeness.architecture_conflicts),
+    ):
+        if actual != expected:
+            raise ValueError("diagram_integrity_error")
+    ev_ids: set[tuple[str, UUID]] = set()
+    ev_logical: set[tuple[str, str]] = set()
+    for row in evidence:
+        budget.check()
+        if (row.record.record_type, row.record.id) in ev_ids or (
+            row.record.record_type,
+            row.record.logical_id,
+        ) in ev_logical:
+            raise ValueError("diagram_integrity_error")
+        ev_ids.add((row.record.record_type, row.record.id))
+        ev_logical.add((row.record.record_type, row.record.logical_id))
+        _cap(len(row.record.logical_id.encode()), budget.limits.max_logical_id_bytes)
+        if row.source_fact_key is not None:
+            _cap(
+                len(row.source_fact_key.encode()),
+                budget.limits.max_source_fact_key_bytes,
+            )
+    final = data.model_copy(update={"evidence": evidence, "evidence_total": total})
+    plan.data = final
+    result = plan.finish(
+        precomputed_groups=group_state,
+        precomputed_rel_groups=rel_groups,
     )
     if source.header(scope, budget) != completeness:
         raise ValueError("diagram_integrity_error")

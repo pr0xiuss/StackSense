@@ -63,6 +63,8 @@ _DIRECTION_RULES: dict[
             ArchitectureEntityKind.MODULE,
             ArchitectureEntityKind.COMPONENT,
             ArchitectureEntityKind.CONTROLLER,
+            ArchitectureEntityKind.WORKER,
+            ArchitectureEntityKind.DATA_REPOSITORY,
             ArchitectureEntityKind.MESSAGE_BROKER,
         },
         set(ArchitectureEntityKind),

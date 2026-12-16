@@ -39,6 +39,8 @@ class PlatformSnapshotManifest:
     total_files: int
     total_bytes: int
     artifacts: tuple[PlatformArtifact, ...]
+    project_name: str | None = None
+    repository_name: str | None = None
 
 
 class PlatformRepositoryGateway:
@@ -128,6 +130,8 @@ class HttpPlatformRepositoryGateway(PlatformRepositoryGateway):
                 )
                 for item in payload["artifacts"]
             )
+            raw_proj = payload.get("project_name")
+            raw_repo = payload.get("repository_name")
             return PlatformSnapshotManifest(
                 id=UUID(revision["id"]),
                 project_id=UUID(revision["project_id"]),
@@ -137,6 +141,16 @@ class HttpPlatformRepositoryGateway(PlatformRepositoryGateway):
                 total_files=int(revision["total_files"]),
                 total_bytes=int(revision["total_bytes"]),
                 artifacts=artifacts,
+                project_name=(
+                    raw_proj.strip()
+                    if isinstance(raw_proj, str) and raw_proj.strip()
+                    else None
+                ),
+                repository_name=(
+                    raw_repo.strip()
+                    if isinstance(raw_repo, str) and raw_repo.strip()
+                    else None
+                ),
             )
         except httpx.HTTPStatusError as exc:
             status = exc.response.status_code

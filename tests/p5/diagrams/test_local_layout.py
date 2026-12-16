@@ -75,7 +75,9 @@ def test_overview_rolls_up_detail_without_losing_relationship_members():
     assert second_endpoint.record.id not in {
         node.entity.id for node in built.spec.nodes
     }
-    assert service.record.id in {node.entity.id for node in built.spec.nodes}
+    assert service.record.id in {
+        ref.id for membership in built.catalog.groups for ref in membership.members
+    }
     assert len(built.spec.edges) == 2
     assert {m.relationship.id for edge in built.spec.edges for m in edge.members} == {
         relation(
@@ -100,7 +102,7 @@ def test_overview_rolls_up_detail_without_losing_relationship_members():
             Control(),
         )
         assert {route.edge_id for route in layout.routes} == {
-            edge.id for edge in built.spec.edges
+            edge.id for edge in built.presentation.edges
         }
         assert all(route.sections for route in layout.routes)
     finally:
@@ -128,9 +130,10 @@ def test_overview_explicit_selection_keeps_deep_services_and_workers():
         limits, (app.record.id, service.record.id, worker.record.id)
     )
     built = BUILDERS[DiagramTemplate.OVERVIEW].build(source, limits, request)
-    assert {app.record.id, service.record.id, worker.record.id} <= {
-        node.entity.id for node in built.spec.nodes
+    represented = {node.entity.id for node in built.spec.nodes} | {
+        ref.id for membership in built.catalog.groups for ref in membership.members
     }
+    assert {app.record.id, service.record.id, worker.record.id} <= represented
     assert relation(5, service, worker).record.id in {
         member.relationship.id for edge in built.spec.edges for member in edge.members
     }
@@ -220,3 +223,74 @@ def test_spec_only_does_not_invoke_layout_and_forwards_the_view(monkeypatch):
         == value.spec
     )
     assert captured[0][-1] == view
+
+
+@pytest.mark.parametrize("template", list(DiagramTemplate))
+def test_preview_and_authoritative_pipeline_produce_identical_geometry(
+    monkeypatch, template
+):
+    from contextlib import contextmanager
+
+    from backend.platform.diagrams.export import prepare_diagram
+    from backend.platform.diagrams.layout import (
+        TEMPLATE_LAYOUT_PROFILES,
+        create_layout_profile,
+    )
+
+    class _DatasetSource:
+        def __init__(self, dataset):
+            self._dataset = dataset
+
+        def header(self, _scope, _budget):
+            return self._dataset.completeness
+
+        def scan(self, collection, _scope, _budget):
+            return iter(getattr(self._dataset, collection))
+
+    from backend.platform.diagrams.service import canonical_scope
+
+    record = record_for(prepared(template))
+    limits = local_layout._active_limits()
+    scope = canonical_scope(record)
+    source_data = monorepo().model_copy(update={"scope": scope})
+    adapter = _DatasetSource(source_data)
+
+    @contextmanager
+    def fake_source(_database_url, _budget):
+        yield adapter
+
+    monkeypatch.setattr(
+        "backend.platform.diagrams.query.canonical_read_source", fake_source
+    )
+    preview_spec, preview_layout, preview_svg = local_layout.render_local_diagram(
+        record, template, "memory://test"
+    )
+    fonts = DiagramFonts()
+    try:
+        profile = create_layout_profile(
+            TEMPLATE_LAYOUT_PROFILES[template],
+            local_layout._local_runtime_lock(),
+            fonts.manifest_digest(),
+        )
+    finally:
+        fonts.close()
+    built, prod_layout = prepare_diagram(
+        adapter,
+        source_data.scope,
+        template,
+        LocalLayoutEngine(limits),
+        profile,
+        limits,
+        monotonic() + 30,
+        Control(),
+    )
+    assert preview_spec == built.spec
+    assert preview_layout.presentation == prod_layout.presentation
+    assert preview_layout.nodes == prod_layout.nodes
+    assert preview_layout.groups == prod_layout.groups
+    assert preview_layout.routes == prod_layout.routes
+    assert preview_layout.bounds == prod_layout.bounds
+    assert [
+        (lbl.owner_id, lbl.box, lbl.display_text) for lbl in preview_layout.labels
+    ] == [(lbl.owner_id, lbl.box, lbl.display_text) for lbl in prod_layout.labels]
+    assert preview_svg == svg_bytes(built.spec, prod_layout, limits)

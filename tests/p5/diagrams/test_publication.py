@@ -9,6 +9,7 @@ from uuid import uuid4
 
 import pytest
 from sqlalchemy import select
+from sqlalchemy.engine import make_url
 from sqlalchemy.orm import Session
 
 from backend.platform.delivery.contracts import (
@@ -99,7 +100,14 @@ def lease_for(engine, template, selected_scope=None, *, claim=True):
 
 
 def candidate(
-    engine, template, tmp_path, monkeypatch, *, prepared_value=None, catalog=None
+    engine,
+    template,
+    tmp_path,
+    monkeypatch,
+    *,
+    prepared_value=None,
+    catalog=None,
+    svg_override=None,
 ):
     if template != DiagramTemplate.OVERVIEW:
         overview, output, _, _ = candidate(
@@ -148,7 +156,11 @@ def candidate(
         "spec": initial.spec.to_bytes(),
         "layout": initial.layout.to_bytes(),
         "members": (catalog or empty_parts(template)[1]).to_bytes(),
-        "svg": svg_bytes(initial.spec, initial.layout, DiagramLimits()),
+        "svg": (
+            svg_override
+            if svg_override is not None
+            else svg_bytes(initial.spec, initial.layout, DiagramLimits())
+        ),
     }
     members = tuple(
         MemberDescriptor.model_validate_json(
@@ -243,6 +255,37 @@ def test_real_staging_seal_m1_rollback_commit_and_exact_m5_read(
     path.write_bytes(path.read_bytes().replace(b"1.0.0", b"9.0.0", 1))
     with pytest.raises(ValueError, match="diagram_integrity_error"):
         DiagramReader(store, DiagramLimits()).read_exact(ref.scope, ref)
+
+
+@pytest.mark.parametrize("template", list(DiagramTemplate))
+def test_accepted_svg_from_prior_renderer_remains_readable(
+    diagram_db, tmp_path, monkeypatch, template
+):
+    engine, _, _ = diagram_db
+    initial = prepared(template)
+    prior_renderer_svg = b"<!-- sealed by an earlier renderer -->" + svg_bytes(
+        initial.spec, initial.layout, DiagramLimits()
+    )
+    lease, output, repo, _ = candidate(
+        engine,
+        template,
+        tmp_path,
+        monkeypatch,
+        svg_override=prior_renderer_svg,
+    )
+    with PublicationUnitOfWork(engine, timeout_seconds=5, lock_timeout_ms=1000) as uow:
+        receipt = uow.complete(lease, output, DiagramPublicationPort)
+        uow.commit()
+
+    store = artifacts.LocalGeneratedArtifactStore(
+        DatabaseReadAuthority(engine, DiagramLimits(), actor_id=None), DiagramLimits()
+    )
+    value, svg = DiagramReader(store, DiagramLimits()).read_verified(
+        receipt.accepted.reference.scope, receipt.accepted.reference
+    )
+    assert value.descriptor.reference == receipt.accepted.reference
+    assert svg == prior_renderer_svg
+    assert repo.prepared(lease.identity, receipt.accepted.reference.generation_id)
 
 
 @pytest.mark.parametrize(
@@ -408,6 +451,15 @@ def test_project_admission_is_exclusive_and_releases_after_failure(diagram_db):
             pass
     with repo.build_admission(project, DiagramLimits()):
         pass
+    work_a, work_b = uuid4().bytes, uuid4().bytes
+    with repo.build_admission(project, DiagramLimits(), scope_key=work_a):
+        with (
+            pytest.raises(ValueError, match="diagram_store_unavailable"),
+            repo.build_admission(project, DiagramLimits(), scope_key=work_a),
+        ):
+            pytest.fail("same work admitted concurrently")
+        with repo.build_admission(project, DiagramLimits(), scope_key=work_b):
+            pass
 
 
 def test_same_attempt_reservation_is_unique_across_connections(diagram_db):
@@ -471,7 +523,7 @@ def test_retired_orphan_gc_is_reserved_read_back_and_idempotent(
         json.dumps(
             dict(
                 version="1.0.0",
-                database_url=url,
+                database_url=str(make_url(url).set(drivername="postgresql+psycopg")),
                 schema=schema,
                 profiles=[],
             )

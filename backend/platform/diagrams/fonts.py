@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import hashlib
+import os
+import threading
 import unicodedata
-from dataclasses import dataclass
+from collections import OrderedDict
+from dataclasses import dataclass, field
 from decimal import ROUND_HALF_EVEN, Decimal
 from importlib.metadata import version
 from io import BytesIO
@@ -60,6 +63,18 @@ class PreparedText:
 
 
 def _scaled(value: int | float, size: int, units: int) -> int:
+    if (
+        type(value) is int
+        and type(size) is int
+        and type(units) is int
+        and units > 0
+        and size >= 0
+    ):
+        q, r = divmod(abs(value) * size, units)
+        two_r = r * 2
+        if two_r > units or (two_r == units and (q & 1)):
+            q += 1
+        return -q if value < 0 else q
     return int(
         (Decimal(str(value)) * size / units).quantize(
             Decimal(1), rounding=ROUND_HALF_EVEN
@@ -107,28 +122,80 @@ class _OutlinePen(BasePen):  # type: ignore[misc]
         raise ValueError("diagram_font_open_contour")
 
 
-class DiagramFonts:
-    def __init__(self) -> None:
-        if version("fonttools") != "4.68.0":
-            raise ValueError("diagram_runtime_unavailable")
-        self.manifest = FontManifest.from_bytes(
-            (ASSETS / "font-manifest.json").read_bytes(), max_bytes=8192
-        )
-        if tuple(f.name for f in self.manifest.files) != (
-            "DejaVuSans-Bold.ttf",
-            "DejaVuSans.ttf",
-        ):
-            raise ValueError("diagram_font_manifest_invalid")
-        self.notice = (ASSETS / "LICENSE.dejavu.txt").read_text(encoding="utf-8")
-        if (
-            hashlib.sha256(self.notice.encode()).hexdigest()
-            != self.manifest.license_sha256
-        ):
-            raise ValueError("diagram_font_notice_integrity")
-        self._fonts: dict[str, Any] = {}
-        self._hashes: dict[str, str] = {}
-        for entry in self.manifest.files:
+_GLYPH_CACHE_MAX = 512
+_PREPARED_CACHE_MAX = 2048
+_BUNDLE_LOCK = threading.RLock()
+
+
+@dataclass(slots=True)
+class _FontBundle:
+    manifest: FontManifest
+    notice: str
+    hashes: dict[str, str]
+    fonts: dict[str, Any]
+    cmaps: dict[str, dict[int, str]]
+    hmtx: dict[str, Any]
+    units: dict[str, int]
+    glyph_sets: dict[str, Any]
+    stats: dict[str, tuple[int, int]]
+    lock: threading.RLock = field(default_factory=threading.RLock)
+    glyph_cache: OrderedDict[tuple[str, int, str], Glyph] = field(
+        default_factory=OrderedDict
+    )
+    prepared_cache: OrderedDict[tuple[str, int, int, str], PreparedText] = field(
+        default_factory=OrderedDict
+    )
+
+
+_SHARED_BUNDLES: dict[tuple[int, Path, str], _FontBundle] = {}
+
+
+def _file_stat_key(path: Path) -> tuple[int, int]:
+    st = path.stat()
+    return (int(st.st_size), int(st.st_mtime_ns))
+
+
+def _load_font_bundle() -> _FontBundle:
+    assets_dir = ASSETS.resolve()
+    manifest_path = ASSETS / "font-manifest.json"
+    manifest_bytes = manifest_path.read_bytes()
+    manifest_sha = hashlib.sha256(manifest_bytes).hexdigest()
+    bundle_key = (os.getpid(), assets_dir, manifest_sha)
+    with _BUNDLE_LOCK:
+        cached = _SHARED_BUNDLES.get(bundle_key)
+        if cached is not None:
+            notice_path = ASSETS / "LICENSE.dejavu.txt"
+            if _file_stat_key(notice_path) == cached.stats.get(
+                "LICENSE.dejavu.txt"
+            ) and all(
+                _file_stat_key(ASSETS / entry.name) == cached.stats.get(entry.name)
+                for entry in cached.manifest.files
+            ):
+                return cached
+
+    manifest = FontManifest.from_bytes(manifest_bytes, max_bytes=8192)
+    if tuple(f.name for f in manifest.files) != (
+        "DejaVuSans-Bold.ttf",
+        "DejaVuSans.ttf",
+    ):
+        raise ValueError("diagram_font_manifest_invalid")
+    notice_path = ASSETS / "LICENSE.dejavu.txt"
+    notice = notice_path.read_text(encoding="utf-8")
+    if hashlib.sha256(notice.encode()).hexdigest() != manifest.license_sha256:
+        raise ValueError("diagram_font_notice_integrity")
+    stats: dict[str, tuple[int, int]] = {
+        "LICENSE.dejavu.txt": _file_stat_key(notice_path)
+    }
+    loaded_fonts: dict[str, Any] = {}
+    hashes: dict[str, str] = {}
+    cmaps: dict[str, dict[int, str]] = {}
+    hmtx: dict[str, Any] = {}
+    units: dict[str, int] = {}
+    glyph_sets: dict[str, Any] = {}
+    try:
+        for entry in manifest.files:
             path = ASSETS / entry.name
+            stats[entry.name] = _file_stat_key(path)
             content = path.read_bytes()
             if (
                 len(content) != entry.size_bytes
@@ -142,18 +209,63 @@ class DiagramFonts:
                 font.close()
                 raise ValueError("diagram_font_version")
             style = "bold" if "Bold" in entry.name else "regular"
-            self._fonts[style], self._hashes[style] = font, entry.sha256
-            if any(ord(c) not in font.getBestCmap() for c in "[U+0123456789ABCDEF] "):
-                self.close()
+            loaded_fonts[style], hashes[style] = font, entry.sha256
+            cmap = font.getBestCmap()
+            if any(ord(c) not in cmap for c in "[U+0123456789ABCDEF] "):
                 raise ValueError("diagram_font_escape_glyph_unavailable")
+            cmaps[style] = cmap
+            hmtx[style] = font["hmtx"].metrics
+            units[style] = font["head"].unitsPerEm
+            glyph_sets[style] = font.getGlyphSet()
+    except Exception:
+        for font in loaded_fonts.values():
+            font.close()
+        raise
+
+    bundle = _FontBundle(
+        manifest=manifest,
+        notice=notice,
+        hashes=hashes,
+        fonts=loaded_fonts,
+        cmaps=cmaps,
+        hmtx=hmtx,
+        units=units,
+        glyph_sets=glyph_sets,
+        stats=stats,
+    )
+    with _BUNDLE_LOCK:
+        if len(_SHARED_BUNDLES) >= 8:
+            _SHARED_BUNDLES.clear()
+        existing = _SHARED_BUNDLES.get(bundle_key)
+        if existing is not None:
+            for font in loaded_fonts.values():
+                font.close()
+            return existing
+        _SHARED_BUNDLES[bundle_key] = bundle
+    return bundle
+
+
+class DiagramFonts:
+    def __init__(self) -> None:
+        if version("fonttools") != "4.68.0":
+            raise ValueError("diagram_runtime_unavailable")
+        bundle = _load_font_bundle()
+        self._bundle = bundle
+        self.manifest = bundle.manifest
+        self.notice = bundle.notice
+        self._fonts: dict[str, Any] = dict(bundle.fonts)
+        self._hashes: dict[str, str] = dict(bundle.hashes)
 
     def close(self) -> None:
-        for font in self._fonts.values():
-            font.close()
         self._fonts.clear()
 
     def prepare(
-        self, text: str, *, bold: bool = False, max_width: int = 240000
+        self,
+        text: str,
+        *,
+        bold: bool = False,
+        max_width: int = 240000,
+        font_size: int | None = None,
     ) -> PreparedText:
         if not 1 <= max_width <= 240000:
             raise ValueError("diagram_limit_exceeded")
@@ -161,8 +273,21 @@ class DiagramFonts:
         if len(text.encode()) > 4096:
             raise ValueError("diagram_limit_exceeded")
         style: Literal["regular", "bold"] = "bold" if bold else "regular"
-        font, size = self._fonts[style], 12000 if bold else 14000
-        cmap = font.getBestCmap()
+        size = font_size if font_size is not None else (12000 if bold else 14000)
+        if not 8000 <= size <= 24000:
+            raise ValueError("diagram_limit_exceeded")
+        # Trigger KeyError if fonts were closed cleanly via close().
+        _ = self._fonts[style]
+        bundle = self._bundle
+        cache_key = (style, size, max_width, text)
+        with bundle.lock:
+            cached = bundle.prepared_cache.get(cache_key)
+            if cached is not None:
+                bundle.prepared_cache.move_to_end(cache_key)
+                return cached
+        cmap = bundle.cmaps[style]
+        hmtx = bundle.hmtx[style]
+        units = bundle.units[style]
         parts: list[str] = []
         escaped = False
         for c in text:
@@ -177,22 +302,28 @@ class DiagramFonts:
         clipped = len(display) > 96
         if clipped:
             display = display[:95] + ("…" if 0x2026 in cmap else ".")
-        units = font["head"].unitsPerEm
 
-        def width(value: str) -> int:
-            return _scaled(
-                sum(font["hmtx"].metrics[cmap[ord(c)]][0] for c in value), size, units
-            )
+        def prefix_widths(value: str) -> list[int]:
+            widths = [0]
+            acc = 0
+            for ch in value:
+                acc += int(hmtx[cmap[ord(ch)]][0])
+                widths.append(acc)
+            return widths
 
         lines: list[str] = []
         rest = display
+        ellipsis = "…" if 0x2026 in cmap else "."
+        ellipsis_units = int(hmtx[cmap[ord(ellipsis)]][0])
         for line_number in range(2):
             if not rest:
                 break
+            punits = prefix_widths(rest)
             end = 0
-            while end < len(rest) and width(rest[: end + 1]) <= max_width:
+            n_rest = len(rest)
+            while end < n_rest and _scaled(punits[end + 1], size, units) <= max_width:
                 end += 1
-            if end == len(rest):
+            if end == n_rest:
                 lines.append(rest)
                 rest = ""
                 break
@@ -203,15 +334,20 @@ class DiagramFonts:
                 rest = rest[cut:].lstrip(" ")
             else:
                 clipped = True
-                ellipsis = "…" if 0x2026 in cmap else "."
-                while end > 0 and width(rest[:end] + ellipsis) > max_width:
+                while (
+                    end > 0
+                    and _scaled(punits[end] + ellipsis_units, size, units) > max_width
+                ):
                     end -= 1
                 lines.append(rest[:end] + ellipsis)
         display = "\n".join(lines)
         if len(display) > 96:
-            display = display[:95] + ("…" if 0x2026 in cmap else ".")
+            display = display[:95] + ellipsis
             clipped = True
-        glyph_set = font.getGlyphSet()
+
+        glyph_set = bundle.glyph_sets[style]
+        font = bundle.fonts[style]
+        style_hash = self._hashes[style]
         glyphs: dict[Id, Glyph] = {}
         placements: list[GlyphPlacement] = []
         advance_units = 0
@@ -224,22 +360,36 @@ class DiagramFonts:
                 line += 1
                 continue
             name = cmap[ord(c)]
-            glyph_id = visual_id(
-                "glyph", (self._hashes[style], style, font.getGlyphID(name), size)
-            )
-            pen = _OutlinePen(glyph_set, size, units)
-            glyph_set[name].draw(pen)
-            glyphs[glyph_id] = Glyph(
-                id=glyph_id, font=style, commands=tuple(pen.commands)
-            )
+            gkey = (style, size, name)
+            with bundle.lock:
+                glyph = bundle.glyph_cache.get(gkey)
+                if glyph is not None:
+                    bundle.glyph_cache.move_to_end(gkey)
+            if glyph is None:
+                with bundle.lock:
+                    glyph = bundle.glyph_cache.get(gkey)
+                    if glyph is None:
+                        glyph_id = visual_id(
+                            "glyph",
+                            (style_hash, style, font.getGlyphID(name), size),
+                        )
+                        pen = _OutlinePen(glyph_set, size, units)
+                        glyph_set[name].draw(pen)
+                        glyph = Glyph(
+                            id=glyph_id, font=style, commands=tuple(pen.commands)
+                        )
+                        bundle.glyph_cache[gkey] = glyph
+                        if len(bundle.glyph_cache) > _GLYPH_CACHE_MAX:
+                            bundle.glyph_cache.popitem(last=False)
+            glyphs[glyph.id] = glyph
             placements.append(
                 GlyphPlacement(
-                    glyph_id=glyph_id,
+                    glyph_id=glyph.id,
                     origin=Point(x=_scaled(advance_units, size, units), y=line * 18000),
                 )
             )
-            advance_units += font["hmtx"].metrics[name][0]
-        return PreparedText(
+            advance_units += int(hmtx[name][0])
+        prepared = PreparedText(
             text,
             display,
             escaped,
@@ -248,6 +398,12 @@ class DiagramFonts:
             tuple(glyphs[k] for k in sorted(glyphs)),
             tuple(placements),
         )
+        with bundle.lock:
+            bundle.prepared_cache[cache_key] = prepared
+            bundle.prepared_cache.move_to_end(cache_key)
+            if len(bundle.prepared_cache) > _PREPARED_CACHE_MAX:
+                bundle.prepared_cache.popitem(last=False)
+        return prepared
 
     def manifest_digest(self) -> str:
         return hashlib.sha256(canonical_bytes(self.manifest)).hexdigest()

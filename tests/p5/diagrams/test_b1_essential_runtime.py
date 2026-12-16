@@ -173,6 +173,10 @@ def scene(profile, count, compound=False):
         "architecture_compound_v1",
         "dependency_layered_v1",
         "static_flow_v1",
+        "system_overview_v2",
+        "component_architecture_v2",
+        "dependency_map_v2",
+        "data_flow_v2",
         "simple_layered_v1",
     ],
 )

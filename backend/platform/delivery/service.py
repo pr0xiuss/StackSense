@@ -17,7 +17,7 @@ from typing import cast as type_cast
 from uuid import UUID, uuid4
 
 from pydantic import Field, TypeAdapter, model_validator
-from sqlalchemy import cast, event, func, or_, select, update
+from sqlalchemy import cast, delete, event, func, or_, select, update
 from sqlalchemy.dialects.postgresql import JSONB, insert
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
@@ -231,6 +231,15 @@ class DeliveryCoordinator:
             profiles.append(("task_registration", True))
             if reconciliation:
                 profiles.append(("reconciliation_scheduling", True))
+            active_profiles = {profile for profile, _ in profiles} | {
+                "reconciliation_scheduling"
+            }
+            session.execute(
+                delete(Capability).where(
+                    Capability.worker_id == worker_id,
+                    Capability.profile.notin_(active_profiles),
+                )
+            )
             for profile, ready in profiles:
                 session.execute(
                     insert(Capability)
@@ -307,7 +316,7 @@ class DeliveryCoordinator:
                         Work.next_eligible_at <= now,
                         or_(Work.dispatch_until.is_(None), Work.dispatch_until <= now),
                     )
-                    .order_by(Work.next_eligible_at, Work.id)
+                    .order_by(Bundle.created_at.desc(), Work.next_eligible_at, Work.id)
                     .limit(self.budgets.max_items)
                 )
             )
@@ -550,6 +559,26 @@ class DeliveryCoordinator:
                     retry_delay=self.retry_delay,
                 )
         return count
+
+    def discover_version(self, record: ArchitectureVersionResponse) -> int:
+        """Ensure one exact published version without scanning the global backlog."""
+        with self.reader() as reader:
+            try:
+                header, inspection = reader.inspect_requested_with_header(record)
+            except DeliveryContractError, ValueError:
+                return 0
+        with self.session() as session, session.begin():
+            SqlAlchemyDeliveryRepository(session).ensure_bundle(
+                inspection.scope,
+                self.policy,
+                inspection.eligibility,
+                revisit_seconds=self.budgets.revisit_seconds,
+                runtime_profile=self.budgets.model_dump(mode="json"),
+                source_header=json.loads(
+                    TypeAdapter(PublishedArchitectureHeader).dump_json(header)
+                ),
+            )
+        return 1
 
     def discover(self) -> int:
         """One bounded leased page; reset after a complete pass, revisit waits."""

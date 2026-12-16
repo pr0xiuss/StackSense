@@ -40,7 +40,7 @@ export default function ProjectCard({
   onProjectUpdated,
   lastCreatedRepo = null,
 }) {
-  const [expanded, setExpanded] = useState(index === 0);
+  const [expanded, setExpanded] = useState(false);
   const [repositories, setRepositories] = useState(null);
   const [loadingRepos, setLoadingRepos] = useState(false);
   const [reposError, setReposError] = useState(null);

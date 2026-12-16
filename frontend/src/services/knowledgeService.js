@@ -40,6 +40,7 @@ export const knowledgeService = {
     if (params.q !== undefined && params.q !== null) qs.set('q', params.q);
     if (params.mode) qs.set('mode', params.mode);
     if (params.limit) qs.set('limit', String(params.limit));
+    if (params.sort) qs.set('sort', params.sort);
     if (params.cursor) qs.set('cursor', params.cursor);
     if (params.timeout_seconds) qs.set('timeout_seconds', String(params.timeout_seconds));
 

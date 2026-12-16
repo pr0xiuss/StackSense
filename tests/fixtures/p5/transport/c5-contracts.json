@@ -890,9 +890,33 @@
               "default": null,
               "title": "Source Id"
             },
+            "source_kind": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Source Kind"
+            },
             "source_logical_id": {
               "title": "Source Logical Id",
               "type": "string"
+            },
+            "source_name": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Source Name"
             },
             "status": {
               "title": "Status",
@@ -911,9 +935,33 @@
               "default": null,
               "title": "Target Id"
             },
+            "target_kind": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Target Kind"
+            },
             "target_logical_id": {
               "title": "Target Logical Id",
               "type": "string"
+            },
+            "target_name": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Target Name"
             }
           },
           "required": [
@@ -3841,7 +3889,7 @@
             },
             "subject_ids": {
               "items": {
-                "pattern": "^(diagram://|d[ngepl]:|gl:)[0-9a-f]{64}$",
+                "pattern": "^(diagram://|d[ngepl]:|dpe:|gl:)[0-9a-f]{64}$",
                 "type": "string"
               },
               "title": "Subject Ids",
@@ -4539,7 +4587,7 @@
               "type": "boolean"
             },
             "id": {
-              "pattern": "^(diagram://|d[ngepl]:|gl:)[0-9a-f]{64}$",
+              "pattern": "^(diagram://|d[ngepl]:|dpe:|gl:)[0-9a-f]{64}$",
               "title": "Id",
               "type": "string"
             },
@@ -4556,12 +4604,12 @@
               "type": "array"
             },
             "source_visual_id": {
-              "pattern": "^(diagram://|d[ngepl]:|gl:)[0-9a-f]{64}$",
+              "pattern": "^(diagram://|d[ngepl]:|dpe:|gl:)[0-9a-f]{64}$",
               "title": "Source Visual Id",
               "type": "string"
             },
             "target_visual_id": {
-              "pattern": "^(diagram://|d[ngepl]:|gl:)[0-9a-f]{64}$",
+              "pattern": "^(diagram://|d[ngepl]:|dpe:|gl:)[0-9a-f]{64}$",
               "title": "Target Visual Id",
               "type": "string"
             }
@@ -4595,7 +4643,7 @@
               ]
             },
             "id": {
-              "pattern": "^(diagram://|d[ngepl]:|gl:)[0-9a-f]{64}$",
+              "pattern": "^(diagram://|d[ngepl]:|dpe:|gl:)[0-9a-f]{64}$",
               "title": "Id",
               "type": "string"
             },
@@ -4622,7 +4670,7 @@
             "parent_group_id": {
               "anyOf": [
                 {
-                  "pattern": "^(diagram://|d[ngepl]:|gl:)[0-9a-f]{64}$",
+                  "pattern": "^(diagram://|d[ngepl]:|dpe:|gl:)[0-9a-f]{64}$",
                   "type": "string"
                 },
                 {
@@ -4637,7 +4685,7 @@
             },
             "visible_member_ids": {
               "items": {
-                "pattern": "^(diagram://|d[ngepl]:|gl:)[0-9a-f]{64}$",
+                "pattern": "^(diagram://|d[ngepl]:|dpe:|gl:)[0-9a-f]{64}$",
                 "type": "string"
               },
               "title": "Visible Member Ids",
@@ -4674,6 +4722,18 @@
               "title": "Category",
               "type": "string"
             },
+            "display_name": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Display Name"
+            },
             "entity": {
               "$ref": "#/$defs/EntityRef"
             },
@@ -4687,7 +4747,7 @@
             "group_id": {
               "anyOf": [
                 {
-                  "pattern": "^(diagram://|d[ngepl]:|gl:)[0-9a-f]{64}$",
+                  "pattern": "^(diagram://|d[ngepl]:|dpe:|gl:)[0-9a-f]{64}$",
                   "type": "string"
                 },
                 {
@@ -4697,7 +4757,7 @@
               "title": "Group Id"
             },
             "id": {
-              "pattern": "^(diagram://|d[ngepl]:|gl:)[0-9a-f]{64}$",
+              "pattern": "^(diagram://|d[ngepl]:|dpe:|gl:)[0-9a-f]{64}$",
               "title": "Id",
               "type": "string"
             },
@@ -5138,7 +5198,10 @@
           "additionalProperties": false,
           "properties": {
             "builder_version": {
-              "const": "1.0.0",
+              "enum": [
+                "1.0.0",
+                "1.1.0"
+              ],
               "title": "Builder Version",
               "type": "string"
             },
@@ -5188,7 +5251,7 @@
           "$ref": "#/$defs/Coverage"
         },
         "diagram_id": {
-          "pattern": "^(diagram://|d[ngepl]:|gl:)[0-9a-f]{64}$",
+          "pattern": "^(diagram://|d[ngepl]:|dpe:|gl:)[0-9a-f]{64}$",
           "title": "Diagram Id",
           "type": "string"
         },
@@ -6378,7 +6441,7 @@
       "properties": {
         "collapsed_group_ids": {
           "items": {
-            "pattern": "^(diagram://|d[ngepl]:|gl:)[0-9a-f]{64}$",
+            "pattern": "^(diagram://|d[ngepl]:|dpe:|gl:)[0-9a-f]{64}$",
             "type": "string"
           },
           "maxItems": 64,
@@ -6508,7 +6571,7 @@
             },
             "subject_ids": {
               "items": {
-                "pattern": "^(diagram://|d[ngepl]:|gl:)[0-9a-f]{64}$",
+                "pattern": "^(diagram://|d[ngepl]:|dpe:|gl:)[0-9a-f]{64}$",
                 "type": "string"
               },
               "title": "Subject Ids",
@@ -7243,7 +7306,7 @@
               "type": "boolean"
             },
             "id": {
-              "pattern": "^(diagram://|d[ngepl]:|gl:)[0-9a-f]{64}$",
+              "pattern": "^(diagram://|d[ngepl]:|dpe:|gl:)[0-9a-f]{64}$",
               "title": "Id",
               "type": "string"
             },
@@ -7260,12 +7323,12 @@
               "type": "array"
             },
             "source_visual_id": {
-              "pattern": "^(diagram://|d[ngepl]:|gl:)[0-9a-f]{64}$",
+              "pattern": "^(diagram://|d[ngepl]:|dpe:|gl:)[0-9a-f]{64}$",
               "title": "Source Visual Id",
               "type": "string"
             },
             "target_visual_id": {
-              "pattern": "^(diagram://|d[ngepl]:|gl:)[0-9a-f]{64}$",
+              "pattern": "^(diagram://|d[ngepl]:|dpe:|gl:)[0-9a-f]{64}$",
               "title": "Target Visual Id",
               "type": "string"
             }
@@ -7299,7 +7362,7 @@
               ]
             },
             "id": {
-              "pattern": "^(diagram://|d[ngepl]:|gl:)[0-9a-f]{64}$",
+              "pattern": "^(diagram://|d[ngepl]:|dpe:|gl:)[0-9a-f]{64}$",
               "title": "Id",
               "type": "string"
             },
@@ -7326,7 +7389,7 @@
             "parent_group_id": {
               "anyOf": [
                 {
-                  "pattern": "^(diagram://|d[ngepl]:|gl:)[0-9a-f]{64}$",
+                  "pattern": "^(diagram://|d[ngepl]:|dpe:|gl:)[0-9a-f]{64}$",
                   "type": "string"
                 },
                 {
@@ -7341,7 +7404,7 @@
             },
             "visible_member_ids": {
               "items": {
-                "pattern": "^(diagram://|d[ngepl]:|gl:)[0-9a-f]{64}$",
+                "pattern": "^(diagram://|d[ngepl]:|dpe:|gl:)[0-9a-f]{64}$",
                 "type": "string"
               },
               "title": "Visible Member Ids",
@@ -7378,6 +7441,18 @@
               "title": "Category",
               "type": "string"
             },
+            "display_name": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Display Name"
+            },
             "entity": {
               "$ref": "#/$defs/EntityRef"
             },
@@ -7391,7 +7466,7 @@
             "group_id": {
               "anyOf": [
                 {
-                  "pattern": "^(diagram://|d[ngepl]:|gl:)[0-9a-f]{64}$",
+                  "pattern": "^(diagram://|d[ngepl]:|dpe:|gl:)[0-9a-f]{64}$",
                   "type": "string"
                 },
                 {
@@ -7401,7 +7476,7 @@
               "title": "Group Id"
             },
             "id": {
-              "pattern": "^(diagram://|d[ngepl]:|gl:)[0-9a-f]{64}$",
+              "pattern": "^(diagram://|d[ngepl]:|dpe:|gl:)[0-9a-f]{64}$",
               "title": "Id",
               "type": "string"
             },
@@ -7438,6 +7513,69 @@
           "title": "DiagramNode",
           "type": "object"
         },
+        "DiagramPresentation": {
+          "additionalProperties": false,
+          "description": "Versioned display graph linked to the canonical semantic spec.",
+          "properties": {
+            "diagram_id": {
+              "pattern": "^(diagram://|d[ngepl]:|dpe:|gl:)[0-9a-f]{64}$",
+              "title": "Diagram Id",
+              "type": "string"
+            },
+            "edges": {
+              "items": {
+                "$ref": "#/$defs/PresentationEdge"
+              },
+              "maxItems": 4000,
+              "title": "Edges",
+              "type": "array"
+            },
+            "hidden_relationships": {
+              "items": {
+                "$ref": "#/$defs/RelationshipRef"
+              },
+              "maxItems": 20000,
+              "title": "Hidden Relationships",
+              "type": "array"
+            },
+            "presentation_digest": {
+              "pattern": "^[0-9a-f]{64}$",
+              "title": "Presentation Digest",
+              "type": "string"
+            },
+            "semantic_digest": {
+              "pattern": "^[0-9a-f]{64}$",
+              "title": "Semantic Digest",
+              "type": "string"
+            },
+            "version": {
+              "enum": [
+                "6.0.0",
+                "7.0.0",
+                "8.0.0",
+                "9.0.0",
+                "10.0.0",
+                "11.0.0",
+                "12.0.0",
+                "13.0.0",
+                "14.0.0",
+                "15.0.0"
+              ],
+              "title": "Version",
+              "type": "string"
+            }
+          },
+          "required": [
+            "version",
+            "diagram_id",
+            "semantic_digest",
+            "edges",
+            "hidden_relationships",
+            "presentation_digest"
+          ],
+          "title": "DiagramPresentation",
+          "type": "object"
+        },
         "DiagramSpec": {
           "additionalProperties": false,
           "properties": {
@@ -7453,7 +7591,7 @@
               "$ref": "#/$defs/Coverage"
             },
             "diagram_id": {
-              "pattern": "^(diagram://|d[ngepl]:|gl:)[0-9a-f]{64}$",
+              "pattern": "^(diagram://|d[ngepl]:|dpe:|gl:)[0-9a-f]{64}$",
               "title": "Diagram Id",
               "type": "string"
             },
@@ -7582,7 +7720,7 @@
           "additionalProperties": false,
           "properties": {
             "edge_id": {
-              "pattern": "^(diagram://|d[ngepl]:|gl:)[0-9a-f]{64}$",
+              "pattern": "^(diagram://|d[ngepl]:|dpe:|gl:)[0-9a-f]{64}$",
               "title": "Edge Id",
               "type": "string"
             },
@@ -7770,7 +7908,7 @@
               "type": "string"
             },
             "id": {
-              "pattern": "^(diagram://|d[ngepl]:|gl:)[0-9a-f]{64}$",
+              "pattern": "^(diagram://|d[ngepl]:|dpe:|gl:)[0-9a-f]{64}$",
               "title": "Id",
               "type": "string"
             }
@@ -7787,7 +7925,7 @@
           "additionalProperties": false,
           "properties": {
             "glyph_id": {
-              "pattern": "^(diagram://|d[ngepl]:|gl:)[0-9a-f]{64}$",
+              "pattern": "^(diagram://|d[ngepl]:|dpe:|gl:)[0-9a-f]{64}$",
               "title": "Glyph Id",
               "type": "string"
             },
@@ -7828,7 +7966,7 @@
               "type": "array"
             },
             "id": {
-              "pattern": "^(diagram://|d[ngepl]:|gl:)[0-9a-f]{64}$",
+              "pattern": "^(diagram://|d[ngepl]:|dpe:|gl:)[0-9a-f]{64}$",
               "title": "Id",
               "type": "string"
             },
@@ -7837,7 +7975,7 @@
               "type": "string"
             },
             "owner_id": {
-              "pattern": "^(diagram://|d[ngepl]:|gl:)[0-9a-f]{64}$",
+              "pattern": "^(diagram://|d[ngepl]:|dpe:|gl:)[0-9a-f]{64}$",
               "title": "Owner Id",
               "type": "string"
             }
@@ -7883,6 +8021,10 @@
                 "architecture_compound_v1",
                 "dependency_layered_v1",
                 "static_flow_v1",
+                "system_overview_v2",
+                "component_architecture_v2",
+                "dependency_map_v2",
+                "data_flow_v2",
                 "simple_layered_v1"
               ],
               "title": "Id",
@@ -7918,7 +8060,7 @@
               "$ref": "#/$defs/Box"
             },
             "diagram_id": {
-              "pattern": "^(diagram://|d[ngepl]:|gl:)[0-9a-f]{64}$",
+              "pattern": "^(diagram://|d[ngepl]:|dpe:|gl:)[0-9a-f]{64}$",
               "title": "Diagram Id",
               "type": "string"
             },
@@ -7963,7 +8105,10 @@
               "type": "string"
             },
             "layout_schema_version": {
-              "const": "1.0.0",
+              "enum": [
+                "1.0.0",
+                "1.1.0"
+              ],
               "title": "Layout Schema Version",
               "type": "string"
             },
@@ -7988,6 +8133,17 @@
               },
               "title": "Ports",
               "type": "array"
+            },
+            "presentation": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/DiagramPresentation"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
             },
             "profile": {
               "$ref": "#/$defs/LayoutProfile"
@@ -8236,12 +8392,12 @@
           "additionalProperties": false,
           "properties": {
             "id": {
-              "pattern": "^(diagram://|d[ngepl]:|gl:)[0-9a-f]{64}$",
+              "pattern": "^(diagram://|d[ngepl]:|dpe:|gl:)[0-9a-f]{64}$",
               "title": "Id",
               "type": "string"
             },
             "owner_id": {
-              "pattern": "^(diagram://|d[ngepl]:|gl:)[0-9a-f]{64}$",
+              "pattern": "^(diagram://|d[ngepl]:|dpe:|gl:)[0-9a-f]{64}$",
               "title": "Owner Id",
               "type": "string"
             },
@@ -8264,7 +8420,7 @@
               "$ref": "#/$defs/Box"
             },
             "id": {
-              "pattern": "^(diagram://|d[ngepl]:|gl:)[0-9a-f]{64}$",
+              "pattern": "^(diagram://|d[ngepl]:|dpe:|gl:)[0-9a-f]{64}$",
               "title": "Id",
               "type": "string"
             }
@@ -8274,6 +8430,95 @@
             "box"
           ],
           "title": "PositionedBox",
+          "type": "object"
+        },
+        "PresentationEdge": {
+          "additionalProperties": false,
+          "description": "Lossless visual bundle referring to, never replacing, canonical edges.",
+          "properties": {
+            "direction": {
+              "enum": [
+                "canonical",
+                "reversed_consumes"
+              ],
+              "title": "Direction",
+              "type": "string"
+            },
+            "id": {
+              "pattern": "^(diagram://|d[ngepl]:|dpe:|gl:)[0-9a-f]{64}$",
+              "title": "Id",
+              "type": "string"
+            },
+            "kind": {
+              "$ref": "#/$defs/ArchitectureRelationshipKind"
+            },
+            "label": {
+              "title": "Label",
+              "type": "string"
+            },
+            "members": {
+              "items": {
+                "$ref": "#/$defs/RelationshipRef"
+              },
+              "minItems": 1,
+              "title": "Members",
+              "type": "array"
+            },
+            "mixed_status": {
+              "title": "Mixed Status",
+              "type": "boolean"
+            },
+            "source_visual_id": {
+              "pattern": "^(diagram://|d[ngepl]:|dpe:|gl:)[0-9a-f]{64}$",
+              "title": "Source Visual Id",
+              "type": "string"
+            },
+            "statuses": {
+              "items": {
+                "$ref": "#/$defs/PresentationStatusCount"
+              },
+              "minItems": 1,
+              "title": "Statuses",
+              "type": "array"
+            },
+            "target_visual_id": {
+              "pattern": "^(diagram://|d[ngepl]:|dpe:|gl:)[0-9a-f]{64}$",
+              "title": "Target Visual Id",
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "source_visual_id",
+            "target_visual_id",
+            "kind",
+            "direction",
+            "members",
+            "label",
+            "statuses",
+            "mixed_status"
+          ],
+          "title": "PresentationEdge",
+          "type": "object"
+        },
+        "PresentationStatusCount": {
+          "additionalProperties": false,
+          "properties": {
+            "count": {
+              "exclusiveMinimum": 0,
+              "maximum": 9007199254740991,
+              "title": "Count",
+              "type": "integer"
+            },
+            "status": {
+              "$ref": "#/$defs/ArchitectureFactStatus"
+            }
+          },
+          "required": [
+            "status",
+            "count"
+          ],
+          "title": "PresentationStatusCount",
           "type": "object"
         },
         "Ref": {
@@ -8400,7 +8645,10 @@
           "additionalProperties": false,
           "properties": {
             "builder_version": {
-              "const": "1.0.0",
+              "enum": [
+                "1.0.0",
+                "1.1.0"
+              ],
               "title": "Builder Version",
               "type": "string"
             },
@@ -10186,9 +10434,33 @@
               "default": null,
               "title": "Source Id"
             },
+            "source_kind": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Source Kind"
+            },
             "source_logical_id": {
               "title": "Source Logical Id",
               "type": "string"
+            },
+            "source_name": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Source Name"
             },
             "status": {
               "title": "Status",
@@ -10207,9 +10479,33 @@
               "default": null,
               "title": "Target Id"
             },
+            "target_kind": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Target Kind"
+            },
             "target_logical_id": {
               "title": "Target Logical Id",
               "type": "string"
+            },
+            "target_name": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Target Name"
             }
           },
           "required": [
@@ -11039,6 +11335,36 @@
     },
     "LayoutSpec": {
       "$defs": {
+        "ArchitectureFactStatus": {
+          "enum": [
+            "confirmed",
+            "supported",
+            "inferred",
+            "unresolved",
+            "conflicting"
+          ],
+          "title": "ArchitectureFactStatus",
+          "type": "string"
+        },
+        "ArchitectureRelationshipKind": {
+          "enum": [
+            "contains",
+            "depends_on",
+            "imports",
+            "calls",
+            "exposes",
+            "consumes",
+            "produces",
+            "connects_to",
+            "persists_to",
+            "uses",
+            "extends",
+            "implements",
+            "routes_to"
+          ],
+          "title": "ArchitectureRelationshipKind",
+          "type": "string"
+        },
         "Box": {
           "additionalProperties": false,
           "properties": {
@@ -11076,11 +11402,74 @@
           "title": "Box",
           "type": "object"
         },
+        "DiagramPresentation": {
+          "additionalProperties": false,
+          "description": "Versioned display graph linked to the canonical semantic spec.",
+          "properties": {
+            "diagram_id": {
+              "pattern": "^(diagram://|d[ngepl]:|dpe:|gl:)[0-9a-f]{64}$",
+              "title": "Diagram Id",
+              "type": "string"
+            },
+            "edges": {
+              "items": {
+                "$ref": "#/$defs/PresentationEdge"
+              },
+              "maxItems": 4000,
+              "title": "Edges",
+              "type": "array"
+            },
+            "hidden_relationships": {
+              "items": {
+                "$ref": "#/$defs/RelationshipRef"
+              },
+              "maxItems": 20000,
+              "title": "Hidden Relationships",
+              "type": "array"
+            },
+            "presentation_digest": {
+              "pattern": "^[0-9a-f]{64}$",
+              "title": "Presentation Digest",
+              "type": "string"
+            },
+            "semantic_digest": {
+              "pattern": "^[0-9a-f]{64}$",
+              "title": "Semantic Digest",
+              "type": "string"
+            },
+            "version": {
+              "enum": [
+                "6.0.0",
+                "7.0.0",
+                "8.0.0",
+                "9.0.0",
+                "10.0.0",
+                "11.0.0",
+                "12.0.0",
+                "13.0.0",
+                "14.0.0",
+                "15.0.0"
+              ],
+              "title": "Version",
+              "type": "string"
+            }
+          },
+          "required": [
+            "version",
+            "diagram_id",
+            "semantic_digest",
+            "edges",
+            "hidden_relationships",
+            "presentation_digest"
+          ],
+          "title": "DiagramPresentation",
+          "type": "object"
+        },
         "EdgeRoute": {
           "additionalProperties": false,
           "properties": {
             "edge_id": {
-              "pattern": "^(diagram://|d[ngepl]:|gl:)[0-9a-f]{64}$",
+              "pattern": "^(diagram://|d[ngepl]:|dpe:|gl:)[0-9a-f]{64}$",
               "title": "Edge Id",
               "type": "string"
             },
@@ -11119,7 +11508,7 @@
               "type": "string"
             },
             "id": {
-              "pattern": "^(diagram://|d[ngepl]:|gl:)[0-9a-f]{64}$",
+              "pattern": "^(diagram://|d[ngepl]:|dpe:|gl:)[0-9a-f]{64}$",
               "title": "Id",
               "type": "string"
             }
@@ -11136,7 +11525,7 @@
           "additionalProperties": false,
           "properties": {
             "glyph_id": {
-              "pattern": "^(diagram://|d[ngepl]:|gl:)[0-9a-f]{64}$",
+              "pattern": "^(diagram://|d[ngepl]:|dpe:|gl:)[0-9a-f]{64}$",
               "title": "Glyph Id",
               "type": "string"
             },
@@ -11177,7 +11566,7 @@
               "type": "array"
             },
             "id": {
-              "pattern": "^(diagram://|d[ngepl]:|gl:)[0-9a-f]{64}$",
+              "pattern": "^(diagram://|d[ngepl]:|dpe:|gl:)[0-9a-f]{64}$",
               "title": "Id",
               "type": "string"
             },
@@ -11186,7 +11575,7 @@
               "type": "string"
             },
             "owner_id": {
-              "pattern": "^(diagram://|d[ngepl]:|gl:)[0-9a-f]{64}$",
+              "pattern": "^(diagram://|d[ngepl]:|dpe:|gl:)[0-9a-f]{64}$",
               "title": "Owner Id",
               "type": "string"
             }
@@ -11232,6 +11621,10 @@
                 "architecture_compound_v1",
                 "dependency_layered_v1",
                 "static_flow_v1",
+                "system_overview_v2",
+                "component_architecture_v2",
+                "dependency_map_v2",
+                "data_flow_v2",
                 "simple_layered_v1"
               ],
               "title": "Id",
@@ -11318,12 +11711,12 @@
           "additionalProperties": false,
           "properties": {
             "id": {
-              "pattern": "^(diagram://|d[ngepl]:|gl:)[0-9a-f]{64}$",
+              "pattern": "^(diagram://|d[ngepl]:|dpe:|gl:)[0-9a-f]{64}$",
               "title": "Id",
               "type": "string"
             },
             "owner_id": {
-              "pattern": "^(diagram://|d[ngepl]:|gl:)[0-9a-f]{64}$",
+              "pattern": "^(diagram://|d[ngepl]:|dpe:|gl:)[0-9a-f]{64}$",
               "title": "Owner Id",
               "type": "string"
             },
@@ -11346,7 +11739,7 @@
               "$ref": "#/$defs/Box"
             },
             "id": {
-              "pattern": "^(diagram://|d[ngepl]:|gl:)[0-9a-f]{64}$",
+              "pattern": "^(diagram://|d[ngepl]:|dpe:|gl:)[0-9a-f]{64}$",
               "title": "Id",
               "type": "string"
             }
@@ -11356,6 +11749,121 @@
             "box"
           ],
           "title": "PositionedBox",
+          "type": "object"
+        },
+        "PresentationEdge": {
+          "additionalProperties": false,
+          "description": "Lossless visual bundle referring to, never replacing, canonical edges.",
+          "properties": {
+            "direction": {
+              "enum": [
+                "canonical",
+                "reversed_consumes"
+              ],
+              "title": "Direction",
+              "type": "string"
+            },
+            "id": {
+              "pattern": "^(diagram://|d[ngepl]:|dpe:|gl:)[0-9a-f]{64}$",
+              "title": "Id",
+              "type": "string"
+            },
+            "kind": {
+              "$ref": "#/$defs/ArchitectureRelationshipKind"
+            },
+            "label": {
+              "title": "Label",
+              "type": "string"
+            },
+            "members": {
+              "items": {
+                "$ref": "#/$defs/RelationshipRef"
+              },
+              "minItems": 1,
+              "title": "Members",
+              "type": "array"
+            },
+            "mixed_status": {
+              "title": "Mixed Status",
+              "type": "boolean"
+            },
+            "source_visual_id": {
+              "pattern": "^(diagram://|d[ngepl]:|dpe:|gl:)[0-9a-f]{64}$",
+              "title": "Source Visual Id",
+              "type": "string"
+            },
+            "statuses": {
+              "items": {
+                "$ref": "#/$defs/PresentationStatusCount"
+              },
+              "minItems": 1,
+              "title": "Statuses",
+              "type": "array"
+            },
+            "target_visual_id": {
+              "pattern": "^(diagram://|d[ngepl]:|dpe:|gl:)[0-9a-f]{64}$",
+              "title": "Target Visual Id",
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "source_visual_id",
+            "target_visual_id",
+            "kind",
+            "direction",
+            "members",
+            "label",
+            "statuses",
+            "mixed_status"
+          ],
+          "title": "PresentationEdge",
+          "type": "object"
+        },
+        "PresentationStatusCount": {
+          "additionalProperties": false,
+          "properties": {
+            "count": {
+              "exclusiveMinimum": 0,
+              "maximum": 9007199254740991,
+              "title": "Count",
+              "type": "integer"
+            },
+            "status": {
+              "$ref": "#/$defs/ArchitectureFactStatus"
+            }
+          },
+          "required": [
+            "status",
+            "count"
+          ],
+          "title": "PresentationStatusCount",
+          "type": "object"
+        },
+        "RelationshipRef": {
+          "additionalProperties": false,
+          "properties": {
+            "id": {
+              "format": "uuid",
+              "title": "Id",
+              "type": "string"
+            },
+            "logical_id": {
+              "title": "Logical Id",
+              "type": "string"
+            },
+            "record_type": {
+              "const": "relationship",
+              "title": "Record Type",
+              "type": "string"
+            }
+          },
+          "required": [
+            "record_type",
+            "id",
+            "logical_id"
+          ],
+          "title": "RelationshipRef",
           "type": "object"
         },
         "RouteSection": {
@@ -11390,7 +11898,7 @@
           "$ref": "#/$defs/Box"
         },
         "diagram_id": {
-          "pattern": "^(diagram://|d[ngepl]:|gl:)[0-9a-f]{64}$",
+          "pattern": "^(diagram://|d[ngepl]:|dpe:|gl:)[0-9a-f]{64}$",
           "title": "Diagram Id",
           "type": "string"
         },
@@ -11435,7 +11943,10 @@
           "type": "string"
         },
         "layout_schema_version": {
-          "const": "1.0.0",
+          "enum": [
+            "1.0.0",
+            "1.1.0"
+          ],
           "title": "Layout Schema Version",
           "type": "string"
         },
@@ -11460,6 +11971,17 @@
           },
           "title": "Ports",
           "type": "array"
+        },
+        "presentation": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DiagramPresentation"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         },
         "profile": {
           "$ref": "#/$defs/LayoutProfile"
@@ -11585,7 +12107,7 @@
         "group_id": {
           "anyOf": [
             {
-              "pattern": "^(diagram://|d[ngepl]:|gl:)[0-9a-f]{64}$",
+              "pattern": "^(diagram://|d[ngepl]:|dpe:|gl:)[0-9a-f]{64}$",
               "type": "string"
             },
             {
@@ -11687,7 +12209,7 @@
             },
             "subject_ids": {
               "items": {
-                "pattern": "^(diagram://|d[ngepl]:|gl:)[0-9a-f]{64}$",
+                "pattern": "^(diagram://|d[ngepl]:|dpe:|gl:)[0-9a-f]{64}$",
                 "type": "string"
               },
               "title": "Subject Ids",
@@ -12517,7 +13039,7 @@
               "$ref": "#/$defs/HandlerProfile"
             },
             "diagram_id": {
-              "pattern": "^(diagram://|d[ngepl]:|gl:)[0-9a-f]{64}$",
+              "pattern": "^(diagram://|d[ngepl]:|dpe:|gl:)[0-9a-f]{64}$",
               "title": "Diagram Id",
               "type": "string"
             },
@@ -12595,7 +13117,7 @@
               "type": "boolean"
             },
             "id": {
-              "pattern": "^(diagram://|d[ngepl]:|gl:)[0-9a-f]{64}$",
+              "pattern": "^(diagram://|d[ngepl]:|dpe:|gl:)[0-9a-f]{64}$",
               "title": "Id",
               "type": "string"
             },
@@ -12612,12 +13134,12 @@
               "type": "array"
             },
             "source_visual_id": {
-              "pattern": "^(diagram://|d[ngepl]:|gl:)[0-9a-f]{64}$",
+              "pattern": "^(diagram://|d[ngepl]:|dpe:|gl:)[0-9a-f]{64}$",
               "title": "Source Visual Id",
               "type": "string"
             },
             "target_visual_id": {
-              "pattern": "^(diagram://|d[ngepl]:|gl:)[0-9a-f]{64}$",
+              "pattern": "^(diagram://|d[ngepl]:|dpe:|gl:)[0-9a-f]{64}$",
               "title": "Target Visual Id",
               "type": "string"
             }
@@ -12651,7 +13173,7 @@
               ]
             },
             "id": {
-              "pattern": "^(diagram://|d[ngepl]:|gl:)[0-9a-f]{64}$",
+              "pattern": "^(diagram://|d[ngepl]:|dpe:|gl:)[0-9a-f]{64}$",
               "title": "Id",
               "type": "string"
             },
@@ -12678,7 +13200,7 @@
             "parent_group_id": {
               "anyOf": [
                 {
-                  "pattern": "^(diagram://|d[ngepl]:|gl:)[0-9a-f]{64}$",
+                  "pattern": "^(diagram://|d[ngepl]:|dpe:|gl:)[0-9a-f]{64}$",
                   "type": "string"
                 },
                 {
@@ -12693,7 +13215,7 @@
             },
             "visible_member_ids": {
               "items": {
-                "pattern": "^(diagram://|d[ngepl]:|gl:)[0-9a-f]{64}$",
+                "pattern": "^(diagram://|d[ngepl]:|dpe:|gl:)[0-9a-f]{64}$",
                 "type": "string"
               },
               "title": "Visible Member Ids",
@@ -12730,6 +13252,18 @@
               "title": "Category",
               "type": "string"
             },
+            "display_name": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Display Name"
+            },
             "entity": {
               "$ref": "#/$defs/EntityRef"
             },
@@ -12743,7 +13277,7 @@
             "group_id": {
               "anyOf": [
                 {
-                  "pattern": "^(diagram://|d[ngepl]:|gl:)[0-9a-f]{64}$",
+                  "pattern": "^(diagram://|d[ngepl]:|dpe:|gl:)[0-9a-f]{64}$",
                   "type": "string"
                 },
                 {
@@ -12753,7 +13287,7 @@
               "title": "Group Id"
             },
             "id": {
-              "pattern": "^(diagram://|d[ngepl]:|gl:)[0-9a-f]{64}$",
+              "pattern": "^(diagram://|d[ngepl]:|dpe:|gl:)[0-9a-f]{64}$",
               "title": "Id",
               "type": "string"
             },
@@ -12790,6 +13324,69 @@
           "title": "DiagramNode",
           "type": "object"
         },
+        "DiagramPresentation": {
+          "additionalProperties": false,
+          "description": "Versioned display graph linked to the canonical semantic spec.",
+          "properties": {
+            "diagram_id": {
+              "pattern": "^(diagram://|d[ngepl]:|dpe:|gl:)[0-9a-f]{64}$",
+              "title": "Diagram Id",
+              "type": "string"
+            },
+            "edges": {
+              "items": {
+                "$ref": "#/$defs/PresentationEdge"
+              },
+              "maxItems": 4000,
+              "title": "Edges",
+              "type": "array"
+            },
+            "hidden_relationships": {
+              "items": {
+                "$ref": "#/$defs/RelationshipRef"
+              },
+              "maxItems": 20000,
+              "title": "Hidden Relationships",
+              "type": "array"
+            },
+            "presentation_digest": {
+              "pattern": "^[0-9a-f]{64}$",
+              "title": "Presentation Digest",
+              "type": "string"
+            },
+            "semantic_digest": {
+              "pattern": "^[0-9a-f]{64}$",
+              "title": "Semantic Digest",
+              "type": "string"
+            },
+            "version": {
+              "enum": [
+                "6.0.0",
+                "7.0.0",
+                "8.0.0",
+                "9.0.0",
+                "10.0.0",
+                "11.0.0",
+                "12.0.0",
+                "13.0.0",
+                "14.0.0",
+                "15.0.0"
+              ],
+              "title": "Version",
+              "type": "string"
+            }
+          },
+          "required": [
+            "version",
+            "diagram_id",
+            "semantic_digest",
+            "edges",
+            "hidden_relationships",
+            "presentation_digest"
+          ],
+          "title": "DiagramPresentation",
+          "type": "object"
+        },
         "DiagramSpec": {
           "additionalProperties": false,
           "properties": {
@@ -12805,7 +13402,7 @@
               "$ref": "#/$defs/Coverage"
             },
             "diagram_id": {
-              "pattern": "^(diagram://|d[ngepl]:|gl:)[0-9a-f]{64}$",
+              "pattern": "^(diagram://|d[ngepl]:|dpe:|gl:)[0-9a-f]{64}$",
               "title": "Diagram Id",
               "type": "string"
             },
@@ -12934,7 +13531,7 @@
           "additionalProperties": false,
           "properties": {
             "edge_id": {
-              "pattern": "^(diagram://|d[ngepl]:|gl:)[0-9a-f]{64}$",
+              "pattern": "^(diagram://|d[ngepl]:|dpe:|gl:)[0-9a-f]{64}$",
               "title": "Edge Id",
               "type": "string"
             },
@@ -13122,7 +13719,7 @@
               "type": "string"
             },
             "id": {
-              "pattern": "^(diagram://|d[ngepl]:|gl:)[0-9a-f]{64}$",
+              "pattern": "^(diagram://|d[ngepl]:|dpe:|gl:)[0-9a-f]{64}$",
               "title": "Id",
               "type": "string"
             }
@@ -13139,7 +13736,7 @@
           "additionalProperties": false,
           "properties": {
             "glyph_id": {
-              "pattern": "^(diagram://|d[ngepl]:|gl:)[0-9a-f]{64}$",
+              "pattern": "^(diagram://|d[ngepl]:|dpe:|gl:)[0-9a-f]{64}$",
               "title": "Glyph Id",
               "type": "string"
             },
@@ -13203,7 +13800,7 @@
               "type": "array"
             },
             "id": {
-              "pattern": "^(diagram://|d[ngepl]:|gl:)[0-9a-f]{64}$",
+              "pattern": "^(diagram://|d[ngepl]:|dpe:|gl:)[0-9a-f]{64}$",
               "title": "Id",
               "type": "string"
             },
@@ -13212,7 +13809,7 @@
               "type": "string"
             },
             "owner_id": {
-              "pattern": "^(diagram://|d[ngepl]:|gl:)[0-9a-f]{64}$",
+              "pattern": "^(diagram://|d[ngepl]:|dpe:|gl:)[0-9a-f]{64}$",
               "title": "Owner Id",
               "type": "string"
             }
@@ -13258,6 +13855,10 @@
                 "architecture_compound_v1",
                 "dependency_layered_v1",
                 "static_flow_v1",
+                "system_overview_v2",
+                "component_architecture_v2",
+                "dependency_map_v2",
+                "data_flow_v2",
                 "simple_layered_v1"
               ],
               "title": "Id",
@@ -13293,7 +13894,7 @@
               "$ref": "#/$defs/Box"
             },
             "diagram_id": {
-              "pattern": "^(diagram://|d[ngepl]:|gl:)[0-9a-f]{64}$",
+              "pattern": "^(diagram://|d[ngepl]:|dpe:|gl:)[0-9a-f]{64}$",
               "title": "Diagram Id",
               "type": "string"
             },
@@ -13338,7 +13939,10 @@
               "type": "string"
             },
             "layout_schema_version": {
-              "const": "1.0.0",
+              "enum": [
+                "1.0.0",
+                "1.1.0"
+              ],
               "title": "Layout Schema Version",
               "type": "string"
             },
@@ -13363,6 +13967,17 @@
               },
               "title": "Ports",
               "type": "array"
+            },
+            "presentation": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/DiagramPresentation"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
             },
             "profile": {
               "$ref": "#/$defs/LayoutProfile"
@@ -13717,12 +14332,12 @@
           "additionalProperties": false,
           "properties": {
             "id": {
-              "pattern": "^(diagram://|d[ngepl]:|gl:)[0-9a-f]{64}$",
+              "pattern": "^(diagram://|d[ngepl]:|dpe:|gl:)[0-9a-f]{64}$",
               "title": "Id",
               "type": "string"
             },
             "owner_id": {
-              "pattern": "^(diagram://|d[ngepl]:|gl:)[0-9a-f]{64}$",
+              "pattern": "^(diagram://|d[ngepl]:|dpe:|gl:)[0-9a-f]{64}$",
               "title": "Owner Id",
               "type": "string"
             },
@@ -13745,7 +14360,7 @@
               "$ref": "#/$defs/Box"
             },
             "id": {
-              "pattern": "^(diagram://|d[ngepl]:|gl:)[0-9a-f]{64}$",
+              "pattern": "^(diagram://|d[ngepl]:|dpe:|gl:)[0-9a-f]{64}$",
               "title": "Id",
               "type": "string"
             }
@@ -13755,6 +14370,95 @@
             "box"
           ],
           "title": "PositionedBox",
+          "type": "object"
+        },
+        "PresentationEdge": {
+          "additionalProperties": false,
+          "description": "Lossless visual bundle referring to, never replacing, canonical edges.",
+          "properties": {
+            "direction": {
+              "enum": [
+                "canonical",
+                "reversed_consumes"
+              ],
+              "title": "Direction",
+              "type": "string"
+            },
+            "id": {
+              "pattern": "^(diagram://|d[ngepl]:|dpe:|gl:)[0-9a-f]{64}$",
+              "title": "Id",
+              "type": "string"
+            },
+            "kind": {
+              "$ref": "#/$defs/ArchitectureRelationshipKind"
+            },
+            "label": {
+              "title": "Label",
+              "type": "string"
+            },
+            "members": {
+              "items": {
+                "$ref": "#/$defs/RelationshipRef"
+              },
+              "minItems": 1,
+              "title": "Members",
+              "type": "array"
+            },
+            "mixed_status": {
+              "title": "Mixed Status",
+              "type": "boolean"
+            },
+            "source_visual_id": {
+              "pattern": "^(diagram://|d[ngepl]:|dpe:|gl:)[0-9a-f]{64}$",
+              "title": "Source Visual Id",
+              "type": "string"
+            },
+            "statuses": {
+              "items": {
+                "$ref": "#/$defs/PresentationStatusCount"
+              },
+              "minItems": 1,
+              "title": "Statuses",
+              "type": "array"
+            },
+            "target_visual_id": {
+              "pattern": "^(diagram://|d[ngepl]:|dpe:|gl:)[0-9a-f]{64}$",
+              "title": "Target Visual Id",
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "source_visual_id",
+            "target_visual_id",
+            "kind",
+            "direction",
+            "members",
+            "label",
+            "statuses",
+            "mixed_status"
+          ],
+          "title": "PresentationEdge",
+          "type": "object"
+        },
+        "PresentationStatusCount": {
+          "additionalProperties": false,
+          "properties": {
+            "count": {
+              "exclusiveMinimum": 0,
+              "maximum": 9007199254740991,
+              "title": "Count",
+              "type": "integer"
+            },
+            "status": {
+              "$ref": "#/$defs/ArchitectureFactStatus"
+            }
+          },
+          "required": [
+            "status",
+            "count"
+          ],
+          "title": "PresentationStatusCount",
           "type": "object"
         },
         "ProducerProfile": {
@@ -13934,7 +14638,10 @@
           "additionalProperties": false,
           "properties": {
             "builder_version": {
-              "const": "1.0.0",
+              "enum": [
+                "1.0.0",
+                "1.1.0"
+              ],
               "title": "Builder Version",
               "type": "string"
             },
@@ -16940,12 +17647,29 @@
               "title": "Knowledge Key",
               "type": "string"
             },
+            "namespace": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Namespace"
+            },
             "rank_tier": {
               "default": 2,
               "maximum": 2,
               "minimum": 1,
               "title": "Rank Tier",
               "type": "integer"
+            },
+            "safe_metadata": {
+              "additionalProperties": true,
+              "title": "Safe Metadata",
+              "type": "object"
             },
             "scope": {
               "$ref": "#/$defs/VersionScope"
@@ -16954,6 +17678,18 @@
               "minimum": 0.0,
               "title": "Score",
               "type": "number"
+            },
+            "source_kind": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Source Kind"
             },
             "source_logical_id": {
               "anyOf": [
@@ -16978,6 +17714,18 @@
               ],
               "default": null
             },
+            "source_title": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Source Title"
+            },
             "status": {
               "anyOf": [
                 {
@@ -16990,6 +17738,18 @@
               "default": null,
               "title": "Status"
             },
+            "target_kind": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Target Kind"
+            },
             "target_logical_id": {
               "anyOf": [
                 {
@@ -17001,6 +17761,18 @@
               ],
               "default": null,
               "title": "Target Logical Id"
+            },
+            "target_title": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Target Title"
             },
             "title": {
               "title": "Title",
@@ -17238,6 +18010,21 @@
         "capabilities": {
           "$ref": "#/$defs/SearchCapabilities"
         },
+        "category_counts": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "type": "integer"
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Category Counts"
+        },
         "generation_id": {
           "format": "uuid",
           "title": "Generation Id",
@@ -17273,6 +18060,19 @@
         },
         "scope": {
           "$ref": "#/$defs/VersionScope"
+        },
+        "took_ms": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Took Ms"
         },
         "total_hits": {
           "minimum": 0,

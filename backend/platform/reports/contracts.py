@@ -35,6 +35,7 @@ from backend.platform.diagrams.contracts import Coverage, PreparedDiagram
 C4_VERSION: Literal["1.0.0"] = "1.0.0"
 REPORT_TYPE: Literal["architecture_analysis"] = "architecture_analysis"
 TEMPLATE_NAME: Literal["architecture_analysis_v1"] = "architecture_analysis_v1"
+TEMPLATE_NAME_V2: Literal["architecture_analysis_v2"] = "architecture_analysis_v2"
 
 Digest = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
 NonnegativeInt = Annotated[StrictInt, Field(ge=0)]
@@ -59,6 +60,10 @@ ReportDiagnosticSeverity = Literal[
 ReportSectionKind = Literal[
     "metadata",
     "inventory",
+    "overview",
+    "system_architecture",
+    "component_architecture",
+    "dependencies_flows",
     "diagrams",
     "diagnostics",
     "coverage",
@@ -214,8 +219,10 @@ class ReportMetadata(FrozenReportModel):
     """Top-level immutable report provenance and scope identity."""
 
     c4_version: Literal["1.0.0"] = C4_VERSION
-    schema_version: Literal["1.0.0"] = "1.0.0"
-    template: Literal["architecture_analysis_v1"] = TEMPLATE_NAME
+    schema_version: Literal["1.0.0", "2.0.0"] = "1.0.0"
+    template: Literal["architecture_analysis_v1", "architecture_analysis_v2"] = (
+        TEMPLATE_NAME
+    )
     report_type: Literal["architecture_analysis"] = REPORT_TYPE
     report_id: UUID
     scope: VersionScope
@@ -294,7 +301,10 @@ class ReportDiagramPlacement(FrozenReportModel):
     clip_rect: tuple[int, int, int, int]
     tile_row: NonnegativeInt | None = None
     tile_column: NonnegativeInt | None = None
+    tile_world_rect: tuple[int, int, int, int] | None = None
     caption: str = ""
+    page_size: Literal["A4", "A4_LANDSCAPE", "A3_LANDSCAPE"] = "A4"
+    overview_of_template: DiagramTemplate | None = None
 
     @model_validator(mode="after")
     def validate_clip_rect(self) -> ReportDiagramPlacement:
@@ -346,6 +356,120 @@ class CoverageSection(FrozenReportModel):
     coverage: ReportCoverage
 
 
+class NamedCount(FrozenReportModel):
+    name: str
+    count: NonnegativeInt
+
+
+class AppOverviewItem(FrozenReportModel):
+    name: str
+    kind: str
+    framework: str | None = None
+    status: str
+    component_count: NonnegativeInt = 0
+    source_path: str | None = None
+
+
+class InfraOverviewItem(FrozenReportModel):
+    name: str
+    kind: str
+    engine: str | None = None
+    status: str
+    connected_apps: tuple[str, ...] = ()
+
+
+class RelationshipSummaryRow(FrozenReportModel):
+    source_name: str
+    source_kind: str
+    relationship_kind: str
+    target_name: str
+    target_kind: str
+    status: str
+    evidence_count: NonnegativeInt = 0
+    supporting_evidence_count: NonnegativeInt = 0
+    conflicting_evidence_count: NonnegativeInt = 0
+    evidence_available: bool = True
+    category: str = "general"
+    direction_known: bool = True
+
+
+class OverviewSection(FrozenReportModel):
+    section_kind: Literal["overview"] = "overview"
+    title: str = "1. Architecture at a Glance"
+    applications: tuple[AppOverviewItem, ...] = ()
+    infrastructure: tuple[InfraOverviewItem, ...] = ()
+    key_interactions: tuple[RelationshipSummaryRow, ...] = ()
+    component_category_counts: tuple[NamedCount, ...] = ()
+    diagnostic_severity_counts: tuple[NamedCount, ...] = ()
+    total_entities: NonnegativeInt = 0
+    total_relationships: NonnegativeInt = 0
+    total_evidence: NonnegativeInt = 0
+    total_unresolved: NonnegativeInt = 0
+    total_conflicts: NonnegativeInt = 0
+    analysis_status: str = "completed"
+    is_partial: bool = False
+
+
+class ApplicationBoundaryProfile(FrozenReportModel):
+    name: str
+    kind: str
+    status: str
+    framework: str | None = None
+    source_path: str | None = None
+    inbound_interactions: tuple[RelationshipSummaryRow, ...] = ()
+    outbound_interactions: tuple[RelationshipSummaryRow, ...] = ()
+    persistence_dependencies: tuple[str, ...] = ()
+    messaging_dependencies: tuple[str, ...] = ()
+    external_integrations: tuple[str, ...] = ()
+
+
+class SystemArchitectureSection(FrozenReportModel):
+    section_kind: Literal["system_architecture"] = "system_architecture"
+    title: str = "2. System Architecture"
+    applications: tuple[ApplicationBoundaryProfile, ...] = ()
+    infrastructure: tuple[InfraOverviewItem, ...] = ()
+    cross_app_interactions: tuple[RelationshipSummaryRow, ...] = ()
+
+
+class CuratedComponentRow(FrozenReportModel):
+    name: str
+    kind: str
+    status: str
+    source_path: str | None = None
+    evidence_count: NonnegativeInt = 0
+    supporting_evidence_count: NonnegativeInt = 0
+    conflicting_evidence_count: NonnegativeInt = 0
+    evidence_available: bool = True
+
+
+class ApplicationComponentGroup(FrozenReportModel):
+    application_name: str
+    application_kind: str
+    counts_by_kind: tuple[NamedCount, ...] = ()
+    curated_components: tuple[CuratedComponentRow, ...] = ()
+    selected_count: NonnegativeInt = 0
+    omitted_count: NonnegativeInt = 0
+
+
+class ComponentArchitectureSection(FrozenReportModel):
+    section_kind: Literal["component_architecture"] = "component_architecture"
+    title: str = "3. Component Architecture"
+    application_groups: tuple[ApplicationComponentGroup, ...] = ()
+    shared_or_unowned_count: NonnegativeInt = 0
+
+
+class DependenciesFlowsSection(FrozenReportModel):
+    section_kind: Literal["dependencies_flows"] = "dependencies_flows"
+    title: str = "4. Dependencies and Data Flows"
+    rows: tuple[RelationshipSummaryRow, ...] = ()
+    selected_count: NonnegativeInt = 0
+    omitted_count: NonnegativeInt = 0
+    static_disclaimer: str = (
+        "All dependencies and data flows reflect statically established source "
+        "relationships, not observed runtime traffic."
+    )
+
+
 class ProvenanceSection(FrozenReportModel):
     section_kind: Literal["provenance"] = "provenance"
     title: str = "Provenance, Licenses & Appendix"
@@ -356,11 +480,16 @@ class ProvenanceSection(FrozenReportModel):
     omitted_totals: OmittedTotals
     source_refs: tuple[ReportSourceRef, ...] = ()
     font_license_notice: str = ""
+    diagnostic_ids: tuple[tuple[str, str, str], ...] = ()
 
 
 ReportSection = Annotated[
     MetadataSection
     | InventorySection
+    | OverviewSection
+    | SystemArchitectureSection
+    | ComponentArchitectureSection
+    | DependenciesFlowsSection
     | DiagramsSection
     | DiagnosticsSection
     | CoverageSection
@@ -382,14 +511,26 @@ class ReportSpec(FrozenReportModel):
 
     @model_validator(mode="after")
     def validate_spec_structure(self) -> ReportSpec:
-        expected_sections = (
-            "metadata",
-            "inventory",
-            "diagrams",
-            "diagnostics",
-            "coverage",
-            "provenance",
-        )
+        if self.metadata.template == TEMPLATE_NAME_V2:
+            expected_sections: tuple[str, ...] = (
+                "overview",
+                "system_architecture",
+                "component_architecture",
+                "dependencies_flows",
+                "diagrams",
+                "diagnostics",
+                "coverage",
+                "provenance",
+            )
+        else:
+            expected_sections = (
+                "metadata",
+                "inventory",
+                "diagrams",
+                "diagnostics",
+                "coverage",
+                "provenance",
+            )
         actual_sections = tuple(s.section_kind for s in self.sections)
         if actual_sections != expected_sections:
             raise ReportContractError(
@@ -415,11 +556,18 @@ class ReportSpec(FrozenReportModel):
         for diagram in self.diagram_inputs:
             if diagram.scope != self.metadata.scope:
                 raise ReportContractError("Report diagram scope mismatch")
-        metadata, _, diagrams, _, coverage, provenance = self.sections
+        diagrams = next(s for s in self.sections if s.section_kind == "diagrams")
+        coverage = next(s for s in self.sections if s.section_kind == "coverage")
+        provenance = next(s for s in self.sections if s.section_kind == "provenance")
+        if self.metadata.template == TEMPLATE_NAME:
+            metadata = self.sections[0]
+            if (
+                not isinstance(metadata, MetadataSection)
+                or metadata.metadata != self.metadata
+            ):
+                raise ReportContractError("Report section binding mismatch")
         if (
-            not isinstance(metadata, MetadataSection)
-            or metadata.metadata != self.metadata
-            or not isinstance(diagrams, DiagramsSection)
+            not isinstance(diagrams, DiagramsSection)
             or diagrams.diagram_inputs != self.diagram_inputs
             or not isinstance(coverage, CoverageSection)
             or coverage.coverage != self.coverage
@@ -477,11 +625,10 @@ class PreparedReport(FrozenReportModel):
 
     @model_validator(mode="after")
     def placement_binding(self) -> Self:
-        section = self.spec.sections[2]
-        if (
-            not isinstance(section, DiagramsSection)
-            or self.page_placements != section.placements
-        ):
+        section = next(
+            (s for s in self.spec.sections if isinstance(s, DiagramsSection)), None
+        )
+        if section is None or self.page_placements != section.placements:
             raise ReportContractError("report placement binding mismatch")
         return self
 

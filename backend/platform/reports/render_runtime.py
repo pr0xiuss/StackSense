@@ -22,13 +22,13 @@ from backend.platform.reports.contracts import (
 _LOCAL_RENDER_GATE = BoundedSemaphore(1)
 
 _CHILD = """
-import sys, os, resource, socket, builtins, io, json, struct
+import sys, os, resource, socket, builtins, io, struct, gc
 sys.path[:0] = TRUSTED_PATHS
 from backend.platform.reports.pdf import ReportLabPdfRenderer
 from backend.platform.reports.contracts import PreparedReport
 from backend.platform.reports.configuration import ReportLimits
 limits = ReportLimits.model_validate_json(LIMITS_JSON)
-resource.setrlimit(resource.RLIMIT_AS, (limits.child_memory_limit_mb*1048576,)*2)
+resource.setrlimit(resource.RLIMIT_DATA, (limits.child_memory_limit_mb*1048576,)*2)
 resource.setrlimit(resource.RLIMIT_CPU, (limits.render_timeout_seconds+1,)*2)
 resource.setrlimit(resource.RLIMIT_FSIZE, (limits.max_pdf_bytes+16384,)*2)
 resource.setrlimit(resource.RLIMIT_CORE, (0,0))
@@ -48,8 +48,10 @@ while True:
     if size > INPUT_MAX: raise ValueError('report_limit_exceeded')
     chunks.append(chunk)
 payload = b''.join(chunks)
-value = json.loads(payload)
-prepared = PreparedReport.model_validate_json(json.dumps(value['prepared']))
+chunks.clear()
+prepared = PreparedReport.model_validate_json(payload)
+del payload
+gc.collect()
 result = ReportLabPdfRenderer(limits).render(prepared, DEADLINE)
 metadata = result.model_dump_json(exclude={'pdf_bytes'}).encode()
 sys.stdout.buffer.write(struct.pack('!I',len(metadata))+metadata)
@@ -124,12 +126,7 @@ class IsolatedReportRenderRuntime:
         if budget <= 0:
             raise TimeoutError("report_timeout")
         deadline = monotonic() + budget
-        payload = json.dumps(
-            {
-                "prepared": json.loads(prepared.model_dump_json()),
-                "limits": self.limits.model_dump(mode="json"),
-            }
-        ).encode()
+        payload = prepared.model_dump_json().encode()
         maximum = self.limits.max_spec_bytes + self.limits.max_embedded_assets_bytes * 2
         if len(payload) > maximum:
             raise ReportContractError("report_limit_exceeded")

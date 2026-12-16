@@ -1,3 +1,4 @@
+const Project = require('../models/Project');
 const Repository = require('../models/Repository');
 const RepositoryRevision = require('../models/RepositoryRevision');
 const RepositoryArtifact = require('../models/RepositoryArtifact');
@@ -11,6 +12,7 @@ const {
 
 class InternalAnalysisSourceService {
   constructor(options = {}) {
+    this._projectModel = options.projectModel || Project;
     this._repositoryModel = options.repositoryModel || Repository;
     this._revisionModel = options.revisionModel || RepositoryRevision;
     this._artifactModel = options.artifactModel || RepositoryArtifact;
@@ -31,16 +33,25 @@ class InternalAnalysisSourceService {
     ) {
       throw new RevisionNotFoundError();
     }
-    return revision;
+    return { revision, repository };
   }
 
   async getManifest(projectId, repositoryId, revisionId) {
-    const revision = await this._requireRevision(projectId, repositoryId, revisionId);
+    const { revision, repository } = await this._requireRevision(
+      projectId,
+      repositoryId,
+      revisionId
+    );
+    const project = this._projectModel?.findById
+      ? await this._projectModel.findById(projectId)
+      : null;
     const artifacts = await this._artifactModel
       .find({ revision_id: revisionId })
       .sort({ path: 1 });
 
     return {
+      project_name: project?.name || null,
+      repository_name: repository?.name || null,
       revision: revision.toJSON(),
       artifacts: artifacts.map((artifact) => {
         const value = artifact.toJSON();

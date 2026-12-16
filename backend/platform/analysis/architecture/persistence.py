@@ -766,6 +766,177 @@ class SqlAlchemyArchitectureRepository(ArchitecturePublicationRepository):
             total,
         )
 
+    def _version_association_logical_map(
+        self,
+        owner_model: Any,
+        owner_column: Any,
+        evidence_column: Any,
+        version_id: UUID,
+    ) -> dict[UUID, tuple[str, ...]]:
+        rows = self._session.execute(
+            select(owner_column, ArchitectureEvidenceModel.logical_id)
+            .join(owner_model, owner_column == owner_model.id)
+            .join(
+                ArchitectureEvidenceModel,
+                evidence_column == ArchitectureEvidenceModel.id,
+            )
+            .where(owner_model.version_id == version_id)
+        ).all()
+        result: dict[UUID, list[str]] = {}
+        for owner_id, logical_id in rows:
+            result.setdefault(owner_id, []).append(logical_id)
+        return {key: tuple(sorted(values)) for key, values in result.items()}
+
+    def list_all_published_entities(
+        self, version_id: UUID, project_id: UUID
+    ) -> tuple[ArchitectureEntity, ...] | None:
+        if not self._is_published(version_id, project_id):
+            return None
+        models = tuple(
+            self._session.scalars(
+                select(ArchitectureEntityModel)
+                .where(ArchitectureEntityModel.version_id == version_id)
+                .order_by(ArchitectureEntityModel.logical_id)
+            )
+        )
+        if not models:
+            return ()
+        associations = self._version_association_logical_map(
+            ArchitectureEntityModel,
+            ArchitectureEntityEvidenceModel.entity_id,
+            ArchitectureEntityEvidenceModel.evidence_id,
+            version_id,
+        )
+        return tuple(
+            self._entity(item, associations.get(item.id, ())) for item in models
+        )
+
+    def list_all_published_relationships(
+        self, version_id: UUID, project_id: UUID
+    ) -> tuple[ArchitectureRelationship, ...] | None:
+        if not self._is_published(version_id, project_id):
+            return None
+        models = tuple(
+            self._session.scalars(
+                select(ArchitectureRelationshipModel)
+                .where(ArchitectureRelationshipModel.version_id == version_id)
+                .order_by(ArchitectureRelationshipModel.logical_id)
+            )
+        )
+        if not models:
+            return ()
+        logical_by_id: dict[UUID, str] = {
+            entity_id: logical_id
+            for entity_id, logical_id in self._session.execute(
+                select(
+                    ArchitectureEntityModel.id, ArchitectureEntityModel.logical_id
+                ).where(ArchitectureEntityModel.version_id == version_id)
+            ).all()
+        }
+        associations = self._version_association_logical_map(
+            ArchitectureRelationshipModel,
+            ArchitectureRelationshipEvidenceModel.relationship_id,
+            ArchitectureRelationshipEvidenceModel.evidence_id,
+            version_id,
+        )
+        return tuple(
+            self._relationship(item, logical_by_id, associations.get(item.id, ()))
+            for item in models
+        )
+
+    def list_all_published_unresolved(
+        self, version_id: UUID, project_id: UUID
+    ) -> tuple[ArchitectureUnresolvedRelationship, ...] | None:
+        if not self._is_published(version_id, project_id):
+            return None
+        models = tuple(
+            self._session.scalars(
+                select(ArchitectureUnresolvedRelationshipModel)
+                .where(ArchitectureUnresolvedRelationshipModel.version_id == version_id)
+                .order_by(ArchitectureUnresolvedRelationshipModel.logical_id)
+            )
+        )
+        if not models:
+            return ()
+        logical_by_id: dict[UUID, str] = {
+            entity_id: logical_id
+            for entity_id, logical_id in self._session.execute(
+                select(
+                    ArchitectureEntityModel.id, ArchitectureEntityModel.logical_id
+                ).where(ArchitectureEntityModel.version_id == version_id)
+            ).all()
+        }
+        associations = self._version_association_logical_map(
+            ArchitectureUnresolvedRelationshipModel,
+            ArchitectureUnresolvedEvidenceModel.unresolved_relationship_id,
+            ArchitectureUnresolvedEvidenceModel.evidence_id,
+            version_id,
+        )
+        return tuple(
+            self._unresolved(
+                item,
+                logical_by_id[item.source_entity_id],
+                associations.get(item.id, ()),
+            )
+            for item in models
+        )
+
+    def list_all_published_conflicts(
+        self, version_id: UUID, project_id: UUID
+    ) -> tuple[ArchitectureConflict, ...] | None:
+        if not self._is_published(version_id, project_id):
+            return None
+        models = tuple(
+            self._session.scalars(
+                select(ArchitectureConflictModel)
+                .where(ArchitectureConflictModel.version_id == version_id)
+                .order_by(ArchitectureConflictModel.logical_id)
+            )
+        )
+        if not models:
+            return ()
+        associations = self._version_association_logical_map(
+            ArchitectureConflictModel,
+            ArchitectureConflictEvidenceModel.conflict_id,
+            ArchitectureConflictEvidenceModel.evidence_id,
+            version_id,
+        )
+        return tuple(
+            self._conflict(item, associations.get(item.id, ())) for item in models
+        )
+
+    def list_published_evidence_by_logical_ids(
+        self, version_id: UUID, project_id: UUID, logical_ids: tuple[str, ...]
+    ) -> tuple[int, tuple[ArchitectureEvidence, ...]] | None:
+        if not self._is_published(version_id, project_id):
+            return None
+        total = int(
+            self._session.scalar(
+                select(func.count())
+                .select_from(ArchitectureEvidenceModel)
+                .where(ArchitectureEvidenceModel.version_id == version_id)
+            )
+            or 0
+        )
+        if not logical_ids:
+            return total, ()
+        unique_ids = tuple(sorted(set(logical_ids)))
+        models: list[ArchitectureEvidenceModel] = []
+        for start in range(0, len(unique_ids), 2000):
+            chunk = unique_ids[start : start + 2000]
+            models.extend(
+                self._session.scalars(
+                    select(ArchitectureEvidenceModel)
+                    .where(
+                        ArchitectureEvidenceModel.version_id == version_id,
+                        ArchitectureEvidenceModel.logical_id.in_(chunk),
+                    )
+                    .order_by(ArchitectureEvidenceModel.logical_id)
+                )
+            )
+        models.sort(key=lambda item: item.logical_id)
+        return total, tuple(self._evidence(item) for item in models)
+
     def list_latest_identities(
         self, project_id: UUID, repository_id: UUID
     ) -> tuple[HistoricalIdentityRecord, ...]:

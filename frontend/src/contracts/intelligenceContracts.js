@@ -117,6 +117,12 @@ export function validateSearchPage(data) {
   assertArray(data.items, 'SearchPage.items');
   assertNumber(data.total_hits, 'SearchPage.total_hits');
   assertBoolean(data.has_more, 'SearchPage.has_more');
+  if (data.category_counts !== undefined && data.category_counts !== null) {
+    assertObject(data.category_counts, 'SearchPage.category_counts');
+  }
+  if (data.took_ms !== undefined && data.took_ms !== null) {
+    assertNumber(data.took_ms, 'SearchPage.took_ms');
+  }
   for (const item of data.items) {
     assertObject(item, 'SearchHit');
     assertString(item.knowledge_key, 'SearchHit.knowledge_key', false);

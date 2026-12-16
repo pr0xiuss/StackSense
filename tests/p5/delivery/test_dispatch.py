@@ -60,3 +60,81 @@ def test_bounded_window_advances_past_unavailable_and_reserved_work(delivery_eng
     for _ in range(4):
         runtime.dispatch()
     assert len({p.work_id for p in runtime.publisher.payloads}) == 3
+
+
+def test_discover_version_creates_exact_bundle_without_backlog_scan(delivery_engine):
+    from backend.platform.analysis.architecture.dto import ArchitectureVersionResponse
+    from backend.platform.delivery.persistence import DeliveryBundleModel as Bundle
+    from tests.p5.delivery.test_source import PublicSourceFixture
+
+    fixture = PublicSourceFixture()
+    header = fixture.header
+    record = ArchitectureVersionResponse(
+        id=header.architecture_version_id,
+        analysis_id=header.analysis_id,
+        project_id=header.project_id,
+        repository_id=header.repository_id,
+        snapshot_id=header.snapshot_id,
+        sequence_number=header.sequence_number,
+        completeness={},
+        entity_count=header.counts.entities,
+        relationship_count=header.counts.relationships,
+        evidence_count=header.counts.evidence,
+        unresolved_relationship_count=header.counts.unresolved,
+        conflict_count=header.counts.conflicts,
+        diagnostic_id=None,
+        source_diagnostic_ids=[],
+        state="published",
+        analyzer_version=header.analyzer_version,
+        ir_schema_version=header.ir_schema_version,
+        architecture_schema_version=header.architecture_schema_version,
+        content_digest=header.content_digest,
+        published_at=header.published_at,
+    )
+    runtime = coordinator(delivery_engine, reader_source=fixture)
+    assert runtime.discover_version(record) == 1
+    assert runtime.discover_version(record) == 1
+    with runtime.session() as session:
+        bundles = session.scalars(select(Bundle)).all()
+        works = session.scalars(select(Work)).all()
+        assert len(bundles) == 1
+        assert bundles[0].architecture_version_id == record.id
+        assert len(works) == 5  # 4 diagrams + 1 search
+
+
+def test_execute_delivery_work_triggers_immediate_dispatch(monkeypatch):
+    from types import SimpleNamespace
+    from uuid import uuid4
+
+    from backend.platform.delivery.contracts import DeliveryWorkPayload
+    from backend.worker import delivery_tasks
+
+    calls = []
+
+    class StubRuntime:
+        dispatch_enabled = True
+
+        def execute(self, payload, worker_id):
+            calls.append(("execute", payload.work_id, worker_id))
+            return "completed"
+
+        def dispatch(self):
+            calls.append(("dispatch",))
+            return 3
+
+    monkeypatch.setattr(delivery_tasks, "_runtime", lambda: StubRuntime())
+    payload = DeliveryWorkPayload(
+        contract_version="1.0.0",
+        project_id=uuid4(),
+        architecture_version_id=uuid4(),
+        bundle_id=uuid4(),
+        work_id=uuid4(),
+        dispatch_epoch=uuid4(),
+        correlation_id="delivery:test",
+    )
+    task_req = SimpleNamespace(request=SimpleNamespace(hostname="worker@host"))
+    res = delivery_tasks.execute_delivery_work.run.__func__(
+        task_req, **payload.model_dump(mode="json")
+    )
+    assert res == {"state": "completed"}
+    assert calls == [("execute", payload.work_id, "worker@host"), ("dispatch",)]

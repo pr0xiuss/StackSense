@@ -22,6 +22,27 @@ const {
 
 const ARCHIVE_EXTENSIONS = new Set(['.zip', '.tar', '.gz', '.tgz', '.bz2', '.7z']);
 
+// Virtualenv / package-manager / VCS directories whose entries (and symlinks) are ignored
+// rather than extracted into the repository snapshot.
+const IGNORED_ARCHIVE_DIRS = new Set([
+  'venv',
+  '.venv',
+  'node_modules',
+  '__pycache__',
+  '.pytest_cache',
+  '.git',
+  '.svn',
+  '.hg',
+  '.next',
+  '.nuxt',
+  '.gradle',
+]);
+
+function isIgnoredArchiveRelPath(relPath) {
+  if (!relPath) return false;
+  return relPath.split('/').some((part) => IGNORED_ARCHIVE_DIRS.has(part));
+}
+
 const WINDOWS_RESERVED_NAMES = new Set([
   'CON', 'PRN', 'AUX', 'NUL',
   'COM1', 'COM2', 'COM3', 'COM4', 'COM5', 'COM6', 'COM7', 'COM8', 'COM9',
@@ -251,28 +272,7 @@ class ArchiveExtractor {
         zipfile.readEntry();
 
         zipfile.on('entry', async (entry) => {
-          entryCount += 1;
-          if (entryCount > MAX_REPOSITORY_FILE_COUNT) {
-            zipfile.close();
-            return reject(
-              new MaxFileCountExceededError(
-                `Archive contains ${entryCount} files, exceeding limit of ${MAX_REPOSITORY_FILE_COUNT}.`
-              )
-            );
-          }
-
           try {
-            // Check for symlinks in externalFileAttributes (Unix mode 0120000 = symlink)
-            const mode = (entry.externalFileAttributes >> 16) & 0o170000;
-            if (mode === 0o120000) {
-              zipfile.close();
-              return reject(
-                new SourceValidationError(
-                  `Archive member '${entry.fileName}' is a link. Symbolic and hard links are not permitted.`
-                )
-              );
-            }
-
             const isDir = entry.fileName.endsWith('/');
             const destFile = sanitizeAndValidateMemberPath(entry.fileName, {
               isDir,
@@ -284,8 +284,33 @@ class ArchiveExtractor {
               return zipfile.readEntry();
             }
 
-            // Check nested archive extensions in relative path
             const relPath = path.relative(destinationDir, destFile).replace(/\\/g, '/');
+            if (isIgnoredArchiveRelPath(relPath)) {
+              return zipfile.readEntry();
+            }
+
+            entryCount += 1;
+            if (entryCount > MAX_REPOSITORY_FILE_COUNT) {
+              zipfile.close();
+              return reject(
+                new MaxFileCountExceededError(
+                  `Archive contains ${entryCount} files, exceeding limit of ${MAX_REPOSITORY_FILE_COUNT}.`
+                )
+              );
+            }
+
+            // Check for symlinks in externalFileAttributes (Unix mode 0120000 = symlink)
+            const mode = (entry.externalFileAttributes >> 16) & 0o170000;
+            if (mode === 0o120000) {
+              zipfile.close();
+              return reject(
+                new SourceValidationError(
+                  `Archive member '${entry.fileName}' is a link. Symbolic and hard links are not permitted.`
+                )
+              );
+            }
+
+            // Check nested archive extensions in relative path
             const parts = relPath.split('/');
             const nestingCount = parts.reduce((cnt, part) => {
               const ext = path.extname(part).toLowerCase();
@@ -383,6 +408,31 @@ class ArchiveExtractor {
             return;
           }
 
+          const isDir = entry.type === 'Directory';
+          let destEntry;
+          try {
+            destEntry = sanitizeAndValidateMemberPath(entry.path, {
+              isDir,
+              destinationDir,
+              destResolved: destinationDir,
+            });
+          } catch (err) {
+            entry.resume();
+            fail(err);
+            return;
+          }
+
+          if (!destEntry) {
+            entry.resume();
+            return;
+          }
+
+          const relPath = path.relative(destinationDir, destEntry).replace(/\\/g, '/');
+          if (isIgnoredArchiveRelPath(relPath)) {
+            entry.resume();
+            return;
+          }
+
           fileCount += 1;
           if (fileCount > MAX_REPOSITORY_FILE_COUNT) {
             entry.resume();
@@ -416,26 +466,6 @@ class ArchiveExtractor {
             return;
           }
 
-          const isDir = entry.type === 'Directory';
-          let destEntry;
-          try {
-            destEntry = sanitizeAndValidateMemberPath(entry.path, {
-              isDir,
-              destinationDir,
-              destResolved: destinationDir,
-            });
-          } catch (err) {
-            entry.resume();
-            fail(err);
-            return;
-          }
-
-          if (!destEntry) {
-            entry.resume();
-            return;
-          }
-
-          const relPath = path.relative(destinationDir, destEntry).replace(/\\/g, '/');
           const parts = relPath.split('/');
           const nestingCount = parts.reduce((cnt, part) => {
             const ext = path.extname(part).toLowerCase();

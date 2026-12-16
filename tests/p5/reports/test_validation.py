@@ -59,13 +59,14 @@ def test_report_validator_rejects_missing_diagram_placement() -> None:
 
     # Filter out DATA_FLOW placement from DiagramsSection
     sec_list = list(spec.sections)
-    diag_sec = sec_list[2]
+    diag_idx = next(i for i, s in enumerate(sec_list) if isinstance(s, DiagramsSection))
+    diag_sec = sec_list[diag_idx]
     assert isinstance(diag_sec, DiagramsSection)
     filtered_placements = tuple(
         p for p in diag_sec.placements if p.template != DiagramTemplate.DATA_FLOW
     )
     new_diag_sec = diag_sec.model_copy(update={"placements": filtered_placements})
-    sec_list[2] = new_diag_sec
+    sec_list[diag_idx] = new_diag_sec
     bad_spec = spec.model_copy(update={"sections": tuple(sec_list)})
 
     validator = ReportValidator()
@@ -83,7 +84,8 @@ def test_report_validator_rejects_duplicate_slot_on_same_page() -> None:
     spec, _, _ = preparer.prepare(context)
 
     sec_list = list(spec.sections)
-    diag_sec = sec_list[2]
+    diag_idx = next(i for i, s in enumerate(sec_list) if isinstance(s, DiagramsSection))
+    diag_sec = sec_list[diag_idx]
     assert isinstance(diag_sec, DiagramsSection)
     p0 = diag_sec.placements[0]
     # Create duplicate placement with same page_index and slot_id
@@ -91,7 +93,7 @@ def test_report_validator_rejects_duplicate_slot_on_same_page() -> None:
     new_diag_sec = diag_sec.model_copy(
         update={"placements": diag_sec.placements + (duplicate_p,)}
     )
-    sec_list[2] = new_diag_sec
+    sec_list[diag_idx] = new_diag_sec
     bad_spec = spec.model_copy(update={"sections": tuple(sec_list)})
 
     validator = ReportValidator()

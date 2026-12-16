@@ -18,8 +18,13 @@ from backend.platform.reports.model import c4_canonical_bytes
 class RendererProfile(FrozenReportModel):
     """Pinned rendering profile guaranteeing deterministic output formatting."""
 
-    profile_id: Literal["reportlab_dejavu_v1"] = "reportlab_dejavu_v1"
-    version: Literal["1.0.0"] = "1.0.0"
+    profile_id: Literal["reportlab_dejavu_v1", "reportlab_dejavu_v2"] = (
+        "reportlab_dejavu_v2"
+    )
+    version: Literal["1.0.0", "2.0.0"] = "2.0.0"
+    template_name: Literal["architecture_analysis_v1", "architecture_analysis_v2"] = (
+        "architecture_analysis_v2"
+    )
     renderer: Literal["reportlab"] = "reportlab"
     renderer_version: Literal["5.1.0"] = "5.1.0"
     pypdf_version: Literal["7.1.1"] = "7.1.1"
@@ -66,7 +71,7 @@ class ReportLimits(FrozenReportModel):
     hard_max_diagnostics: PositiveInt = 10_000
 
     # Byte and page ceilings
-    max_spec_bytes: PositiveInt = 16 * 1024 * 1024  # 16 MiB
+    max_spec_bytes: PositiveInt = 48 * 1024 * 1024  # 48 MiB (within 64 MiB hard cap)
     max_embedded_assets_bytes: PositiveInt = 64 * 1024 * 1024  # 64 MiB
     max_pdf_bytes: PositiveInt = 32 * 1024 * 1024  # 32 MiB
     max_staged_bytes: PositiveInt = 128 * 1024 * 1024  # 128 MiB
@@ -74,19 +79,19 @@ class ReportLimits(FrozenReportModel):
 
     max_pdf_pages: PositiveInt = 128
     hard_max_pdf_pages: PositiveInt = 256
-    max_diagram_tiles: PositiveInt = 16
+    max_diagram_tiles: PositiveInt = 32
     hard_max_diagram_tiles: PositiveInt = 64
     max_text_field_bytes: PositiveInt = 16 * 1024  # 16 KiB
 
     # Timeouts (seconds)
     prepare_timeout_seconds: PositiveInt = 120
-    render_timeout_seconds: PositiveInt = 60
-    total_execution_timeout_seconds: PositiveInt = 240
+    render_timeout_seconds: PositiveInt = 120
+    total_execution_timeout_seconds: PositiveInt = 300
     read_timeout_seconds: PositiveInt = 15
     watchdog_kill_grace_seconds: PositiveInt = 2
 
     # Child memory and concurrency
-    child_memory_limit_mb: PositiveInt = 512
+    child_memory_limit_mb: PositiveInt = 1024
     max_concurrent_local_renders: PositiveInt = 1
     max_concurrent_project_renders: PositiveInt = 1
 

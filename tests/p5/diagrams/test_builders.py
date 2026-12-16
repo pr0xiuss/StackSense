@@ -233,9 +233,25 @@ def test_four_independent_products_and_permutation_stability(template):
 def test_overview_selects_architectural_boundaries_not_frontend_flood():
     source = monorepo()
     result = build(source)
-    selected = {n.entity.id for n in result.spec.nodes}
+    role_members = {
+        ref.id
+        for group, membership in zip(
+            result.spec.groups, result.catalog.groups, strict=True
+        )
+        if group.kind == "presentation_layer"
+        for ref in membership.members
+    }
+    selected = {n.entity.id for n in result.spec.nodes} | role_members
     assert UUID(int=4) in selected and UUID(int=5) in selected  # Python and JS services
-    assert UUID(int=9) in selected  # real cross-boundary UI call, not a filename guess
+    assert UUID(int=9) not in {n.entity.id for n in result.spec.nodes}
+    assert UUID(int=9) in {
+        ref.id
+        for group, membership in zip(
+            result.spec.groups, result.catalog.groups, strict=True
+        )
+        if group.kind == "canonical_container"
+        for ref in membership.members
+    }  # canonical membership remains inspectable in the app boundary
     assert UUID(int=10) not in selected  # unconnected button
     assert UUID(int=16) not in selected  # library granularity
     assert R.IMPORTS not in member_kinds(result)
@@ -244,6 +260,207 @@ def test_overview_selects_architectural_boundaries_not_frontend_flood():
         UUID(int=1),
         UUID(int=2),
     }
+
+
+def test_overview_hides_application_parent_links_but_retains_their_canonical_refs():
+    result = build(monorepo())
+    parent_link_id = UUID(int=100014)  # Application exposes its own endpoint group.
+    shown = {ref.id for edge in result.presentation.edges for ref in edge.members}
+    hidden = {ref.id for ref in result.presentation.hidden_relationships}
+
+    assert parent_link_id not in shown
+    assert parent_link_id in hidden
+    assert shown.isdisjoint(hidden)
+
+
+def test_overview_folds_exposed_orphan_routes_without_counting_them_as_owned():
+    source = monorepo()
+    app = source.entities[0]
+    route = entity(18, K.ENDPOINT)
+    exposed = relation(18, app, route, R.EXPOSES)
+    result = build(
+        source.model_copy(
+            update={
+                "entities": (*source.entities, route),
+                "relationships": (*source.relationships, exposed),
+                "completeness": source.completeness.model_copy(
+                    update={
+                        "architecture_entities": len(source.entities) + 1,
+                        "architecture_relationships": len(source.relationships) + 1,
+                    }
+                ),
+            }
+        )
+    )
+    app_group = next(
+        group
+        for group in result.spec.groups
+        if group.kind == "canonical_container" and group.container.id == app.record.id
+    )
+    endpoint_group = next(
+        group
+        for group, membership in zip(
+            result.spec.groups, result.catalog.groups, strict=True
+        )
+        if group.kind == "presentation_layer" and group.label.startswith("Endpoints")
+    )
+    endpoint_membership = next(
+        membership
+        for group, membership in zip(
+            result.spec.groups, result.catalog.groups, strict=True
+        )
+        if group.id == endpoint_group.id
+    )
+    grouped_members = {
+        ref.id for membership in result.catalog.groups for ref in membership.members
+    }
+    shown = {ref.id for edge in result.presentation.edges for ref in edge.members}
+    hidden = {ref.id for ref in result.presentation.hidden_relationships}
+    omissions = {o.record.id: o.reason for o in result.catalog.omitted}
+
+    assert endpoint_group.parent_group_id == app_group.id
+    assert route.record.id not in {ref.id for ref in endpoint_membership.members}
+    assert route.record.id not in grouped_members
+    assert route.record.id not in {node.entity.id for node in result.spec.nodes}
+    assert exposed.record.id not in shown
+    assert exposed.record.id in hidden or omissions[exposed.record.id] == "collapsed"
+
+
+def test_overview_groups_canonically_owned_workers_inside_the_application():
+    source = monorepo()
+    application, worker = source.entities[0], source.entities[12]
+    containment = relation(19, application, worker, R.CONTAINS)
+    result = build(
+        source.model_copy(
+            update={
+                "relationships": (*source.relationships, containment),
+                "completeness": source.completeness.model_copy(
+                    update={
+                        "architecture_relationships": len(source.relationships) + 1,
+                    }
+                ),
+            }
+        )
+    )
+    worker_group, membership = next(
+        (group, membership)
+        for group, membership in zip(
+            result.spec.groups, result.catalog.groups, strict=True
+        )
+        if group.kind == "presentation_layer" and group.label.startswith("Workers")
+    )
+
+    assert worker.record.id in {ref.id for ref in membership.members}
+    assert worker.record.id not in {node.entity.id for node in result.spec.nodes}
+    assert any(group.id == worker_group.parent_group_id for group in result.spec.groups)
+
+
+def test_presentation_role_groups_preserve_canonical_relationships_and_coverage():
+    app = entity(1, K.APPLICATION)
+    first = entity(2, K.CONTROLLER)
+    second = entity(3, K.CONTROLLER)
+    owner = entity(4, K.APPLICATION)
+    database = entity(5, K.DATABASE)
+    proof = EvidenceProvenance(
+        record=EvidenceRef(
+            record_type="evidence",
+            id=UUID(int=9001),
+            logical_id="evidence:presentation",
+        ),
+        source_record_type="architecture_relationship",
+        producer_id="test.producer",
+        producer_version="1.0.0",
+        artifact_id=None,
+        source_fact_key="fact:presentation",
+        path="src/controllers.py",
+        source_range={"start_line": 4},
+        strength=Strength.DIRECT_SOURCE,
+        polarity=Polarity.SUPPORTING,
+    )
+    source = data(
+        (app, first, second, owner, database),
+        (
+            relation(1, app, first, R.CONTAINS),
+            relation(2, app, second, R.CONTAINS),
+            relation(5, owner, database, R.CONTAINS),
+            relation(
+                3, first, database, R.PERSISTS_TO, evidence=(proof.record.logical_id,)
+            ),
+            relation(
+                4, second, database, R.PERSISTS_TO, evidence=(proof.record.logical_id,)
+            ),
+        ),
+        evidence=(proof,),
+    )
+    result = build(source, T.OVERVIEW)
+    DiagramValidator(DiagramLimits()).semantic(
+        result.spec, result.catalog, source=source
+    )
+
+    role_group = next(g for g in result.spec.groups if g.kind == "presentation_layer")
+    assert role_group.label == "Controllers · 2"
+    assert {
+        ref.id
+        for ref in next(
+            m for m in result.catalog.groups if m.group_id == role_group.id
+        ).members
+    } == {
+        first.record.id,
+        second.record.id,
+    }
+    assert {node.entity.id for node in result.spec.nodes} == {database.record.id}
+    assert {g.container.id for g in result.spec.groups if g.container} >= {
+        app.record.id,
+        owner.record.id,
+    }
+
+    application_groups = {
+        group.container.id: group.id
+        for group in result.spec.groups
+        if group.container is not None
+    }
+    persisted = next(edge for edge in result.spec.edges if edge.label == "writes data")
+    assert persisted.source_visual_id == application_groups[app.record.id]
+    assert persisted.target_visual_id == application_groups[owner.record.id]
+    assert persisted.label == "writes data"
+    assert {member.relationship.id for member in persisted.members} == {
+        UUID(int=100003),
+        UUID(int=100004),
+    }
+    assert all(
+        member.source
+        in next(m for m in result.catalog.groups if m.group_id == role_group.id).members
+        for member in persisted.members
+    )
+    assert all(member.target == database.record for member in persisted.members)
+    assert all(member.evidence == (proof.record,) for member in persisted.members)
+    assert (
+        next(
+            c
+            for c in result.spec.coverage.counts
+            if c.collection == "entities" and c.kind == K.CONTROLLER.value
+        ).represented
+        == 2
+    )
+
+
+def test_unconnected_infrastructure_is_grouped_without_losing_database_identity():
+    database = entity(31, K.DATABASE)
+    result = build(data((database,)), T.OVERVIEW)
+    group = next(
+        g for g in result.spec.groups if g.label == "Unconnected declarations · 1"
+    )
+    members = next(c.members for c in result.catalog.groups if c.group_id == group.id)
+    assert members == (database.record,)
+    assert not result.spec.nodes
+    assert (
+        next(
+            c
+            for c in result.spec.coverage.counts
+            if c.collection == "entities" and c.kind == K.DATABASE.value
+        ).represented
+        == 1
+    )
 
 
 @pytest.mark.parametrize("template", list(T))
@@ -336,9 +553,15 @@ def test_consumes_and_static_flow_labels_are_not_runtime_claims():
         ),
     )
     result = build(source, T.DATA_FLOW)
-    consumes = next(e for e in result.spec.edges if e.label == "consumes from")
+    consumes = next(e for e in result.spec.edges if e.label == "consumes from queue")
     assert consumes.members[0].source == consumer.record
     assert consumes.members[0].target == channel.record
+    assert consumes.source_visual_id == next(
+        n.id for n in result.spec.nodes if n.entity == consumer.record
+    )
+    assert consumes.target_visual_id == next(
+        n.id for n in result.spec.nodes if n.entity == channel.record
+    )
     assert "not observed traffic" in result.spec.legend[0].label
     assert R.DEPENDS_ON not in member_kinds(result)
 
@@ -528,7 +751,12 @@ def test_optional_group_limit_preserves_canonical_nodes_with_explicit_warning(te
         if template == T.DEPENDENCY:
             edges.append(relation(i + 100, nodes[i + 1], nodes[i], R.CALLS))
     result = build(data(nodes, edges), template, limits=DiagramLimits(max_groups=1))
-    assert len(result.spec.nodes) == 6 and len(result.spec.groups) == 1
+    assert len(result.spec.nodes) == (5 if template == T.COMPONENT else 6)
+    assert len(result.spec.groups) == 1
+    represented = {node.entity.id for node in result.spec.nodes} | {
+        ref.id for group in result.catalog.groups for ref in group.members
+    }
+    assert represented >= {node.record.id for node in nodes}
     assert any(
         a.reason.startswith("presentation grouping budget")
         for a in result.spec.annotations
@@ -803,3 +1031,88 @@ def test_legacy_data_flow_artifact_remains_parseable():
         Path(__file__).resolve().parents[2] / "fixtures/p5/diagrams/b2_data_flow.json"
     )
     assert DiagramSpec.model_validate_json(path.read_bytes()).template == T.DATA_FLOW
+
+
+def test_duplicate_source_names_are_qualified_without_dropping_entities():
+    first = entity(701, K.SERVICE).model_copy(
+        update={"name": "main.py", "qualified_name": "src/api/main.py"}
+    )
+    second = entity(702, K.SERVICE).model_copy(
+        update={"name": "main.py", "qualified_name": "src/worker/main.py"}
+    )
+
+    result = build(data((first, second)), T.COMPONENT)
+
+    assert {node.entity.id for node in result.spec.nodes} == {
+        first.record.id,
+        second.record.id,
+    }
+    assert {node.display_name for node in result.spec.nodes} == {
+        "api/main.py",
+        "worker/main.py",
+    }
+
+
+def test_component_architecture_groups_roles_without_ghosts_or_singletons():
+    app = entity(801, K.APPLICATION)
+    ctrl = entity(802, K.CONTROLLER)
+    ep1 = entity(803, K.ENDPOINT)
+    ep2 = entity(804, K.ENDPOINT)
+    svc1 = entity(805, K.SERVICE)
+    svc2 = entity(806, K.SERVICE)
+    repo1 = entity(807, K.DATA_REPOSITORY)
+    repo2 = entity(808, K.DATA_REPOSITORY)
+    worker = entity(809, K.WORKER)  # single worker: must not become a 1-member group
+    db = entity(810, K.DATABASE)
+    source = data(
+        (app, ctrl, ep1, ep2, svc1, svc2, repo1, repo2, worker, db),
+        (
+            relation(1, app, ctrl, R.CONTAINS),
+            relation(2, ctrl, ep1, R.CONTAINS),
+            relation(3, ctrl, ep2, R.CONTAINS),
+            relation(4, app, svc1, R.CONTAINS),
+            relation(5, app, svc2, R.CONTAINS),
+            relation(6, app, repo1, R.CONTAINS),
+            relation(7, app, repo2, R.CONTAINS),
+            relation(8, app, worker, R.CONTAINS),
+            relation(9, app, svc1, R.DEPENDS_ON),
+            relation(10, ep1, ctrl, R.ROUTES_TO),
+            relation(11, ep2, ctrl, R.ROUTES_TO),
+            relation(12, ctrl, svc1, R.CALLS),
+            relation(13, svc1, repo1, R.DEPENDS_ON),
+            relation(14, svc2, repo2, R.DEPENDS_ON),
+            relation(15, repo1, db, R.PERSISTS_TO),
+        ),
+    )
+    result = build(source, T.COMPONENT)
+    group_labels = {g.label for g in result.spec.groups}
+    assert {
+        app.name,
+        "Endpoints · 2",
+        "Services · 2",
+        "Repositories · 2",
+    } <= group_labels
+    # Controller has 0 ungrouped visible children (endpoints moved to Endpoints · 2),
+    # so it must not render as an empty canonical_container ghost box.
+    assert ctrl.name not in group_labels
+    # Single-member roles stay as individual nodes, not 1-member presentation groups.
+    assert "Workers · 1" not in group_labels
+    assert "Controllers · 1" not in group_labels
+    assert {worker.record.id, ctrl.record.id, db.record.id} <= {
+        n.entity.id for n in result.spec.nodes
+    }
+    # Redundant app -> owned role group edge (relation 9) is suppressed in presentation,
+    # while canonical catalog and hidden_relationships retain it.
+    assert not any(
+        e.source_visual_id == app.record.id
+        or (
+            e.source_visual_id
+            == next(g.id for g in result.spec.groups if g.label == app.name)
+            and e.target_visual_id
+            == next(g.id for g in result.spec.groups if g.label == "Services · 2")
+        )
+        for e in result.presentation.edges
+    )
+    assert relation(9, app, svc1, R.DEPENDS_ON).record.logical_id in {
+        ref.logical_id for ref in result.presentation.hidden_relationships
+    }

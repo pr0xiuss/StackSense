@@ -64,10 +64,10 @@ def engine(limits=None):
 @pytest.mark.parametrize(
     "template,profile",
     [
-        ("system_overview", "architecture_compound_v1"),
-        ("component_architecture", "architecture_compound_v1"),
-        ("dependency_map", "dependency_layered_v1"),
-        ("data_flow", "static_flow_v1"),
+        ("system_overview", "system_overview_v2"),
+        ("component_architecture", "component_architecture_v2"),
+        ("dependency_map", "dependency_map_v2"),
+        ("data_flow", "data_flow_v2"),
     ],
 )
 @pytest.mark.parametrize("count", [0, 20, 150, 500])

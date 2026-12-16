@@ -15,6 +15,7 @@ from backend.platform.diagrams.layout import (
     RuntimeGeometry,
     RuntimeLabelBox,
 )
+from backend.platform.diagrams.model import visual_id
 from backend.platform.diagrams.validation import DiagramValidator
 from tests.p5.diagrams.conftest import empty_parts
 from tests.p5.diagrams.test_builders import build, monorepo
@@ -37,14 +38,13 @@ class UnitLayout:
             for i, n in enumerate(scene.nodes)
         }
         label_boxes = {**boxes, **{e.id: boxes[e.source] for e in scene.edges}}
-        parent_ids = {n.parent_id for n in scene.nodes}
         positions = tuple(PositionedBox(id=n.id, box=boxes[n.id]) for n in scene.nodes)
         from backend.platform.diagrams.contracts import EdgeRoute, RouteSection
 
         return LayoutOutcome(
             RuntimeGeometry(
-                nodes=tuple(n for n in positions if n.id not in parent_ids),
-                groups=tuple(n for n in positions if n.id in parent_ids),
+                nodes=tuple(n for n in positions if not n.id.startswith("dg:")),
+                groups=tuple(n for n in positions if n.id.startswith("dg:")),
                 ports=(),
                 labels=tuple(
                     RuntimeLabelBox(
@@ -127,6 +127,24 @@ def test_all_four_exports_are_inert_deterministic_and_font_independent(template)
         for p in label.glyphs
     )
     assert b"DejaVu" in svg
+    labels = {label.id: label for label in layout.labels}
+    glyphs = {glyph.id: glyph for glyph in layout.glyphs}
+    for node in built.spec.nodes:
+        name = labels[visual_id("label", (node.id, "name"))]
+        kind = labels[visual_id("label", (node.id, "kind"))]
+        box = next(item.box for item in layout.nodes if item.id == node.id)
+        assert name.box.x == box.x + 44000
+        assert name.box.y < kind.box.y
+        assert all(glyphs[item.glyph_id].font == "bold" for item in name.glyphs)
+        assert all(glyphs[item.glyph_id].font == "regular" for item in kind.glyphs)
+    fills = {
+        item.attrib.get("fill") for item in root.iter() if item.tag.endswith("rect")
+    }
+    assert "#083a43" in fills
+    assert any(
+        item.tag.endswith("path") and item.attrib.get("stroke") == "#bcecff"
+        for item in root.iter()
+    )
 
 
 def test_svg_cap_and_cooperative_cancellation_are_not_silent():

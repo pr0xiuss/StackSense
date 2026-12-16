@@ -196,6 +196,36 @@ class ArchitecturePublicationRepository(ABC):
     ) -> ArchitecturePage[ArchitectureConflict]:
         raise NotImplementedError
 
+    @abstractmethod
+    def list_all_published_entities(
+        self, version_id: UUID, project_id: UUID
+    ) -> tuple[ArchitectureEntity, ...] | None:
+        raise NotImplementedError
+
+    @abstractmethod
+    def list_all_published_relationships(
+        self, version_id: UUID, project_id: UUID
+    ) -> tuple[ArchitectureRelationship, ...] | None:
+        raise NotImplementedError
+
+    @abstractmethod
+    def list_all_published_unresolved(
+        self, version_id: UUID, project_id: UUID
+    ) -> tuple[ArchitectureUnresolvedRelationship, ...] | None:
+        raise NotImplementedError
+
+    @abstractmethod
+    def list_all_published_conflicts(
+        self, version_id: UUID, project_id: UUID
+    ) -> tuple[ArchitectureConflict, ...] | None:
+        raise NotImplementedError
+
+    @abstractmethod
+    def list_published_evidence_by_logical_ids(
+        self, version_id: UUID, project_id: UUID, logical_ids: tuple[str, ...]
+    ) -> tuple[int, tuple[ArchitectureEvidence, ...]] | None:
+        raise NotImplementedError
+
 
 __all__ = [
     "ArchitecturePersistenceError",

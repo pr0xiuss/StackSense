@@ -4,6 +4,7 @@ Credentials are composed outside task payloads. Index names are concrete, never
 aliases; write-block acknowledgement, complete shards and UUID checks fail closed.
 """
 
+import re
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -98,6 +99,12 @@ class ElasticsearchBackend:
         self._deadline: ContextVar[float | None] = ContextVar(
             "search_deadline", default=None
         )
+        self._last_meta: ContextVar[dict[str, Any] | None] = ContextVar(
+            "search_last_meta", default=None
+        )
+
+    def get_last_search_meta(self) -> dict[str, Any] | None:
+        return self._last_meta.get()
 
     @contextmanager
     def operation(self, deadline: float) -> Iterator[None]:
@@ -321,28 +328,38 @@ class ElasticsearchBackend:
         size: int,
         after: list[Any] | None,
         sort: list[Any],
+        *,
+        post_filter: dict[str, Any] | None = None,
+        aggs: dict[str, Any] | None = None,
     ) -> Any:
         budget = self._remaining() - self.budgets.cancel_seconds
         if budget <= 0:
             raise SearchDeadlineExceededError()
         search_id = None
         try:
+            submit_kwargs: dict[str, Any] = {
+                "pit": {"id": pit_id},
+                "query": query,
+                "size": size,
+                "search_after": after,
+                "sort": sort,
+                "track_total_hits": True,
+                "allow_partial_search_results": False,
+                "timeout": f"{max(1,int(budget*1000))}ms",
+                "wait_for_completion_timeout": "0ms",
+                "keep_on_completion": True,
+                "keep_alive": f"{max(1000,int(budget*1000))}ms",
+            }
+            if post_filter is not None:
+                submit_kwargs["post_filter"] = post_filter
+            if aggs is not None:
+                submit_kwargs["aggs"] = aggs
             result = self._call(
                 self.clients.reader,
                 "async_search.submit",
                 _check_after=False,
                 _request_budget=budget,
-                pit={"id": pit_id},
-                query=query,
-                size=size,
-                search_after=after,
-                sort=sort,
-                track_total_hits=True,
-                allow_partial_search_results=False,
-                timeout=f"{max(1,int(budget*1000))}ms",
-                wait_for_completion_timeout="0ms",
-                keep_on_completion=True,
-                keep_alive=f"{max(1000,int(budget*1000))}ms",
+                **submit_kwargs,
             )
             search_id = result.get("id")
             if result.get("is_running"):
@@ -427,6 +444,42 @@ class ElasticsearchBackend:
             for r in self.iter_records(index_name)
         ]
 
+    def resolve_entity_summaries(
+        self,
+        index_name: str,
+        *,
+        pit_id: str,
+        canonical_references: list[str],
+    ) -> dict[str, dict[str, str | None]]:
+        """Batch-resolve entity titles and kinds for relationship endpoints."""
+        refs = [r for r in dict.fromkeys(canonical_references) if r][:200]
+        if not refs:
+            return {}
+        response = self._search(
+            pit_id,
+            {
+                "bool": {
+                    "filter": [
+                        {"term": {"document_kind": "entity"}},
+                        {"terms": {"canonical_reference": refs}},
+                    ]
+                }
+            },
+            len(refs),
+            None,
+            ["_shard_doc"],
+        )
+        resolved: dict[str, dict[str, str | None]] = {}
+        for hit in response["hits"]["hits"]:
+            src = hit["_source"]
+            ref = src.get("canonical_reference")
+            if isinstance(ref, str):
+                resolved[ref] = {
+                    "title": src.get("title"),
+                    "kind": src.get("kind"),
+                }
+        return resolved
+
     def search_page(
         self,
         index_name: str,
@@ -441,7 +494,12 @@ class ElasticsearchBackend:
         statuses: tuple[str, ...] | None,
         size: int,
         after: list[Any] | None,
+        sort_order: str = "relevance",
     ) -> tuple[list[dict[str, Any]], int, str]:
+        stripped = query.strip()
+        tokens = [t for t in re.split(r"\s+", stripped) if t]
+        has_long_token = any(len(t) >= 4 for t in tokens)
+
         filters: list[dict[str, Any]] = [
             {"term": {"project_id": str(scope.project_id)}},
             {"term": {"architecture_version_id": str(scope.architecture_version_id)}},
@@ -452,32 +510,202 @@ class ElasticsearchBackend:
             {"term": {"snapshot_id": str(scope.snapshot_id)}},
         ]
         for field, values in (
-            ("document_kind", document_kinds),
             ("kind", entity_kinds),
             ("status", statuses),
         ):
             if values is not None:
                 filters.append({"terms": {field: list(values)}})
+
+        post_filter = (
+            {"terms": {"document_kind": list(document_kinds)}}
+            if document_kinds is not None
+            else None
+        )
+
         # Exact matches occupy a disjoint score interval. A boost alone is not
         # an ordering guarantee: sufficiently large BM25 scores can outrank it.
-        clauses = [
+        clauses: list[dict[str, Any]] = [
             {
-                "constant_score": {
-                    "filter": {
-                        "bool": {
-                            "should": [
-                                {"term": {"canonical_reference": query}},
-                                {"term": {"title.keyword": query}},
-                                {"term": {"knowledge_key": query}},
-                            ],
-                            "minimum_should_match": 1,
-                        }
-                    },
-                    "boost": 1,
+                "bool": {
+                    "should": [
+                        {"term": {"canonical_reference": stripped}},
+                        {"term": {"knowledge_key": stripped}},
+                        {
+                            "term": {
+                                "title.keyword": {
+                                    "value": stripped,
+                                    "case_insensitive": True,
+                                }
+                            }
+                        },
+                        {
+                            "term": {
+                                "text_fields.name": {
+                                    "value": stripped,
+                                    "case_insensitive": True,
+                                }
+                            }
+                        },
+                    ],
+                    "minimum_should_match": 1,
+                    "boost": 10.0,
                 }
             },
-            {"multi_match": {"query": query, "fields": ["title^3", "text_fields.*"]}},
+            {
+                "multi_match": {
+                    "query": stripped,
+                    "type": "cross_fields",
+                    "operator": "and",
+                    "fields": [
+                        "title^6",
+                        "text_fields.name^5",
+                        "text_fields.path^4",
+                        "text_fields.namespace^3",
+                        "text_fields.kind^2",
+                        "text_fields.source_logical_id^0.5",
+                        "text_fields.target_logical_id^0.5",
+                    ],
+                    "boost": 4.0,
+                }
+            },
+            {
+                "prefix": {
+                    "title.keyword": {
+                        "value": stripped,
+                        "case_insensitive": True,
+                        "boost": 3.5,
+                    }
+                }
+            },
+            {
+                "match_phrase_prefix": {
+                    "title": {"query": stripped, "max_expansions": 50, "boost": 3.0}
+                }
+            },
+            {
+                "match_phrase_prefix": {
+                    "text_fields.name": {
+                        "query": stripped,
+                        "max_expansions": 50,
+                        "boost": 2.5,
+                    }
+                }
+            },
+            {
+                "match_phrase_prefix": {
+                    "text_fields.path": {
+                        "query": stripped,
+                        "max_expansions": 50,
+                        "boost": 2.0,
+                    }
+                }
+            },
+            {
+                "multi_match": {
+                    "query": stripped,
+                    "type": "most_fields",
+                    "fields": [
+                        "title^5",
+                        "text_fields.name^4",
+                        "text_fields.path^3",
+                        "text_fields.namespace^2",
+                        "text_fields.kind^1.5",
+                        "text_fields.source_record_type",
+                        "text_fields.source_logical_id^0.4",
+                        "text_fields.target_logical_id^0.4",
+                    ],
+                    "minimum_should_match": "75%" if "/" in stripped else "1",
+                    "boost": 1.0,
+                }
+            },
+            {
+                "multi_match": {
+                    "query": stripped,
+                    "fields": [
+                        "safe_metadata.framework^2",
+                        "safe_metadata.database_engine^2",
+                        "safe_metadata.infrastructure_kind^2",
+                        "safe_metadata.architectural_role^1.5",
+                        "safe_metadata.runtime_role^1.5",
+                        "safe_metadata.application_namespace",
+                        "safe_metadata.path^2",
+                    ],
+                    "boost": 1.2,
+                }
+            },
         ]
+        if 3 <= len(stripped) <= 64 and " " not in stripped:
+            clauses.append(
+                {
+                    "wildcard": {
+                        "title.keyword": {
+                            "value": f"*{stripped}*",
+                            "case_insensitive": True,
+                            "boost": 1.5,
+                        }
+                    }
+                }
+            )
+            clauses.append(
+                {
+                    "wildcard": {
+                        "text_fields.path": {
+                            "value": f"*{stripped.lower()}*",
+                            "case_insensitive": True,
+                            "boost": 1.2,
+                        }
+                    }
+                }
+            )
+        if has_long_token:
+            clauses.append(
+                {
+                    "multi_match": {
+                        "query": stripped,
+                        "fields": [
+                            "title^3",
+                            "text_fields.name^2.5",
+                            "text_fields.path^1.5",
+                            "text_fields.namespace",
+                        ],
+                        "fuzziness": "AUTO",
+                        "prefix_length": 1,
+                        "max_expansions": 50,
+                        "boost": 0.6,
+                    }
+                }
+            )
+        if len(tokens) == 1 and len(stripped) >= 8:
+            stem_prefix = stripped[:4]
+            clauses.append(
+                {
+                    "prefix": {
+                        "title.keyword": {
+                            "value": stem_prefix,
+                            "case_insensitive": True,
+                            "boost": 0.2,
+                        }
+                    }
+                }
+            )
+            clauses.append(
+                {
+                    "match_phrase_prefix": {
+                        "title": {
+                            "query": stem_prefix,
+                            "max_expansions": 30,
+                            "boost": 0.2,
+                        }
+                    }
+                }
+            )
+
+        sort_spec: list[Any] = (
+            [{"title.keyword": "asc"}, {"knowledge_key": "asc"}, "_shard_doc"]
+            if sort_order == "name_asc"
+            else [{"_score": "desc"}, {"knowledge_key": "asc"}, "_shard_doc"]
+        )
+
         response = self._search(
             pit_id,
             {
@@ -496,7 +724,7 @@ class ElasticsearchBackend:
                         doc['canonical_reference'].value.equals(params.q)
                     ) || (
                         doc['title.keyword'].size() != 0 &&
-                        doc['title.keyword'].value.equals(params.q)
+                        doc['title.keyword'].value.equalsIgnoreCase(params.q)
                     ) || (
                         doc['knowledge_key'].size() != 0 &&
                         doc['knowledge_key'].value.equals(params.q)
@@ -504,14 +732,33 @@ class ElasticsearchBackend:
                     return (exact ? 2.0 : 1.0)
                         + Math.min(0.99, _score / (1.0 + _score));
                 """,
-                        "params": {"q": query},
+                        "params": {"q": stripped},
                     },
                 }
             },
             size,
             after,
-            [{"_score": "desc"}, {"knowledge_key": "asc"}, "_shard_doc"],
+            sort_spec,
+            post_filter=post_filter,
+            aggs={
+                "by_document_kind": {"terms": {"field": "document_kind", "size": 10}}
+            },
         )
+        buckets = (
+            response.get("aggregations", {})
+            .get("by_document_kind", {})
+            .get("buckets", [])
+        )
+        category_counts = {
+            str(b["key"]): int(b["doc_count"])
+            for b in buckets
+            if isinstance(b, dict) and "key" in b and "doc_count" in b
+        }
+        took_ms = (
+            int(response.get("took", 0)) if response.get("took") is not None else None
+        )
+        self._last_meta.set({"category_counts": category_counts, "took_ms": took_ms})
+
         rows = []
         for hit in response["hits"]["hits"]:
             r = hit["_source"]

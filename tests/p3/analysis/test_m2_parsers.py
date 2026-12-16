@@ -1568,3 +1568,63 @@ class SearchAdapter:
 """,
     )
     assert [f.raw_key for f in es_writes] == ["es:bulk", "index"]
+
+
+def test_sqlalchemy_factory_alias_make_url_and_local_url_vars() -> None:
+    adapter = PythonAstAdapter()
+
+    def _parse(path: str, code: bytes) -> list[ManifestFact]:
+        res = adapter.parse(
+            ParserRequest(
+                artifact_id=uuid4(),
+                path=path,
+                language="python",
+                content=code,
+            )
+        )
+        assert res.success is True and res.document is not None
+        return [f for f in res.document.facts if isinstance(f, ManifestFact)]
+
+    di_facts = _parse(
+        "src/di.py",
+        b"""
+from src.config import AppDbSettings
+
+def get_db_settings() -> AppDbSettings:
+    return AppDbSettings()
+""",
+    )
+    aliases = [f for f in di_facts if f.manifest_type == "settings_provider_alias"]
+    assert len(aliases) == 1
+    assert aliases[0].version == "get_db_settings"
+    assert aliases[0].scope == "src.config:AppDbSettings"
+
+    dep_facts = _parse(
+        "src/service_deps.py",
+        b"""
+from sqlalchemy import create_engine
+from sqlalchemy.engine import make_url
+from src.di import get_db_settings
+
+def build_direct():
+    return create_engine(
+        make_url(get_db_settings().database_url.get_secret_value()).set(
+            drivername="postgresql+psycopg"
+        )
+    )
+
+def build_via_var():
+    url = get_db_settings().database_url.get_secret_value()
+    return create_engine(make_url(url).set(drivername="postgresql+psycopg"))
+""",
+    )
+    refs = [f for f in dep_facts if f.manifest_type == "sqlalchemy_settings_reference"]
+    assert len(refs) == 2
+    assert all(
+        (r.scope, r.version, r.name) == ("src.di", "get_db_settings", "database_url")
+        for r in refs
+    )
+    spurious = [
+        f for f in dep_facts if f.manifest_type == "sqlalchemy_database_configuration"
+    ]
+    assert spurious == []

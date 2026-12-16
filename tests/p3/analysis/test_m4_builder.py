@@ -24,6 +24,7 @@ from backend.platform.analysis.architecture.builder import (
     _relationship_kind_for_target,
 )
 from backend.platform.analysis.architecture.identity import _import_scope_evidence
+from backend.platform.analysis.architecture.validator import _DIRECTION_RULES
 from backend.platform.analysis.ir import (
     IRCompleteness,
     IRConflict,
@@ -112,13 +113,13 @@ def test_database_dependencies_do_not_become_persistence_without_action_evidence
             target,
             {"persistence_action": "read"},
         )[0]
-        == ArchitectureRelationshipKind.CALLS
+        == ArchitectureRelationshipKind.DEPENDS_ON
     )
     assert (
         _relationship_kind_for_target(
             ArchitectureRelationshipKind.CALLS, "rule", source, target, {}
         )[0]
-        == ArchitectureRelationshipKind.CALLS
+        == ArchitectureRelationshipKind.DEPENDS_ON
     )
     assert (
         _dependency_relationship_kind(source, target, {"persistence_action": "write"})
@@ -131,6 +132,35 @@ def test_database_dependencies_do_not_become_persistence_without_action_evidence
         target,
         {"persistence_action": "write"},
     ) == (ArchitectureRelationshipKind.PERSISTS_TO, "rule.explicit_persistence_write")
+    service = SimpleNamespace(kind=ArchitectureEntityKind.SERVICE)
+    assert (
+        _relationship_kind_for_target(
+            ArchitectureRelationshipKind.CALLS, "rule", service, target, {}
+        )[0]
+        == ArchitectureRelationshipKind.DEPENDS_ON
+    )
+
+
+@pytest.mark.parametrize(
+    "source_kind", sorted(_DIRECTION_RULES[ArchitectureRelationshipKind.CALLS][0])
+)
+@pytest.mark.parametrize("target_kind", list(ArchitectureEntityKind))
+@pytest.mark.parametrize("action", [None, "read", "write"])
+def test_mapped_call_direction_satisfies_frozen_validator(
+    source_kind, target_kind, action
+):
+    source = SimpleNamespace(kind=source_kind, metadata={})
+    target = SimpleNamespace(kind=target_kind, metadata={})
+    result, _ = _relationship_kind_for_target(
+        ArchitectureRelationshipKind.CALLS,
+        "rule",
+        source,
+        target,
+        {"persistence_action": action},
+    )
+    allowed_sources, allowed_targets = _DIRECTION_RULES[result]
+    assert source_kind in allowed_sources
+    assert target_kind in allowed_targets
 
 
 def _capacity(**overrides: int) -> ArchitectureCapacityConfig:

@@ -146,4 +146,47 @@ describe('ArchiveExtractor Security & Extraction Defenses', () => {
       ArchiveExtractor.extract(tarPath, destDir)
     ).rejects.toThrow(SourceValidationError);
   });
+
+  test('skips symlinks inside ignored directories (venv, node_modules) in tar archives', async () => {
+    const tar = require('tar');
+    const stageDir = path.join(tempWorkDir, 'stage');
+    await fs.promises.mkdir(path.join(stageDir, 'my-repo', 'backend', 'venv', 'bin'), {
+      recursive: true,
+    });
+    await fs.promises.mkdir(path.join(stageDir, 'my-repo', 'src'), { recursive: true });
+    await fs.promises.writeFile(
+      path.join(stageDir, 'my-repo', 'src', 'app.py'),
+      'print("ok")\n'
+    );
+    await fs.promises.symlink(
+      '/usr/bin/python3',
+      path.join(stageDir, 'my-repo', 'backend', 'venv', 'bin', 'python')
+    );
+
+    const tarPath = path.join(tempWorkDir, 'with_venv_symlink.tar.gz');
+    await tar.c({ gzip: true, file: tarPath, cwd: stageDir }, ['my-repo']);
+
+    const destDir = path.join(tempWorkDir, 'extracted_venv');
+    const result = await ArchiveExtractor.extract(tarPath, destDir, {
+      unwrapSingleRoot: true,
+    });
+
+    expect(fs.existsSync(path.join(result.rootPath, 'src', 'app.py'))).toBe(true);
+    expect(fs.existsSync(path.join(result.rootPath, 'backend', 'venv'))).toBe(false);
+  });
+
+  test('still blocks symlinks outside ignored directories in tar archives', async () => {
+    const tar = require('tar');
+    const stageDir = path.join(tempWorkDir, 'stage_bad');
+    await fs.promises.mkdir(path.join(stageDir, 'my-repo', 'src'), { recursive: true });
+    await fs.promises.symlink('/etc/passwd', path.join(stageDir, 'my-repo', 'src', 'leak'));
+
+    const tarPath = path.join(tempWorkDir, 'bad_symlink.tar');
+    await tar.c({ file: tarPath, cwd: stageDir }, ['my-repo']);
+
+    const destDir = path.join(tempWorkDir, 'extracted_bad');
+    await expect(
+      ArchiveExtractor.extract(tarPath, destDir)
+    ).rejects.toThrow('Symbolic and hard links are not permitted.');
+  });
 });

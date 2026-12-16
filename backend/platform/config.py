@@ -1,10 +1,10 @@
 """StackSense application configuration."""
 
 from functools import lru_cache
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlsplit
 
-from pydantic import Field, SecretStr, field_validator, model_validator
+from pydantic import AliasChoices, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -31,6 +31,13 @@ class Settings(BaseSettings):
     diagram_enabled: bool = False
     diagram_operational_approval: bool = False
     diagram_deployment_json: SecretStr | None = None
+    diagram_artifact_root: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices(
+            "STACKSENSE_DIAGRAM_ARTIFACT_ROOT", "DIAGRAM_ARTIFACT_ROOT"
+        ),
+    )
+    diagram_runtime_mode: Literal["hardened", "portable"] = "hardened"
     stacksense_local_diagrams: bool = False
 
     # M5 is opt-in; configuration is not evidence of deployment conformance.
@@ -318,7 +325,20 @@ class Settings(BaseSettings):
     )
 
 
-@lru_cache
-def get_settings() -> Settings:
-    """Return the cached application settings."""
+@lru_cache(maxsize=4)
+def _cached_settings(_env_mtime_ns: int | None) -> Settings:
     return Settings()
+
+
+def get_settings() -> Settings:
+    """Return the cached application settings, refreshing if .env changes."""
+    from pathlib import Path
+
+    try:
+        mtime_ns: int | None = Path(".env").stat().st_mtime_ns
+    except OSError:
+        mtime_ns = None
+    return _cached_settings(mtime_ns)
+
+
+get_settings.cache_clear = _cached_settings.cache_clear  # type: ignore[attr-defined]

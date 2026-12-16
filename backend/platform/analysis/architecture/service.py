@@ -130,6 +130,7 @@ class ArchitectureQueryService:
 
     def __init__(self, repository: ArchitecturePublicationRepository) -> None:
         self._repository = repository
+        self._supports_bulk_diagram_reads = True
 
     def get_for_analysis(
         self, analysis_id: UUID, project_id: UUID
@@ -322,6 +323,131 @@ class ArchitectureQueryService:
             for item in page.items
         ]
         return _collection(items, page.total, limit, offset)
+
+    def list_all_entities(
+        self, version_id: UUID, project_id: UUID
+    ) -> ArchitectureCollectionResponse:
+        rows = self._repository.list_all_published_entities(version_id, project_id)
+        if rows is None:
+            self._require_page_version(version_id, project_id)
+            rows = ()
+        items = [
+            ArchitectureEntityResponse(
+                id=architecture_resource_id(version_id, "entity", item.logical_id),
+                logical_id=item.logical_id,
+                kind=item.kind.value,
+                name=item.name,
+                namespace=item.namespace,
+                status=item.status.value,
+                evidence_ids=item.evidence_ids,
+                source_ir_keys=item.source_ir_keys,
+                metadata=_plain_mapping(item.metadata),
+            )
+            for item in rows
+        ]
+        return _collection(items, len(items), max(len(items), 1), 0)
+
+    def list_all_relationships(
+        self, version_id: UUID, project_id: UUID
+    ) -> ArchitectureCollectionResponse:
+        rows = self._repository.list_all_published_relationships(version_id, project_id)
+        if rows is None:
+            self._require_page_version(version_id, project_id)
+            rows = ()
+        items = [
+            ArchitectureRelationshipResponse(
+                id=architecture_resource_id(
+                    version_id, "relationship", item.logical_id
+                ),
+                logical_id=item.logical_id,
+                kind=item.kind.value,
+                source_logical_id=item.source_logical_id,
+                target_logical_id=item.target_logical_id,
+                status=item.status.value,
+                evidence_ids=item.evidence_ids,
+                source_ir_keys=item.source_ir_keys,
+                metadata=_plain_mapping(item.metadata),
+            )
+            for item in rows
+        ]
+        return _collection(items, len(items), max(len(items), 1), 0)
+
+    def list_all_unresolved(
+        self, version_id: UUID, project_id: UUID
+    ) -> ArchitectureCollectionResponse:
+        rows = self._repository.list_all_published_unresolved(version_id, project_id)
+        if rows is None:
+            self._require_page_version(version_id, project_id)
+            rows = ()
+        items = [
+            ArchitectureUnresolvedResponse(
+                id=architecture_resource_id(version_id, "unresolved", item.logical_id),
+                logical_id=item.logical_id,
+                kind=item.kind.value,
+                source_logical_id=item.source_logical_id,
+                target_descriptor=item.target_descriptor,
+                reason=item.reason.value,
+                status=item.status.value,
+                evidence_ids=item.evidence_ids,
+                candidate_references=item.candidate_references,
+                metadata=_plain_mapping(item.metadata),
+            )
+            for item in rows
+        ]
+        return _collection(items, len(items), max(len(items), 1), 0)
+
+    def list_all_conflicts(
+        self, version_id: UUID, project_id: UUID
+    ) -> ArchitectureCollectionResponse:
+        rows = self._repository.list_all_published_conflicts(version_id, project_id)
+        if rows is None:
+            self._require_page_version(version_id, project_id)
+            rows = ()
+        items = [
+            ArchitectureConflictResponse(
+                id=architecture_resource_id(version_id, "conflict", item.logical_id),
+                logical_id=item.logical_id,
+                conflict_type=item.conflict_type,
+                subject_key=item.subject_key,
+                evidence_ids=item.evidence_ids,
+                details=_plain_mapping(item.details),
+            )
+            for item in rows
+        ]
+        return _collection(items, len(items), max(len(items), 1), 0)
+
+    def list_evidence_by_logical_ids(
+        self, version_id: UUID, project_id: UUID, logical_ids: tuple[str, ...]
+    ) -> ArchitectureCollectionResponse:
+        result = self._repository.list_published_evidence_by_logical_ids(
+            version_id, project_id, logical_ids
+        )
+        if result is None:
+            self._require_page_version(version_id, project_id)
+            return _collection([], 0, 1, 0)
+        total, rows = result
+        items = [
+            ArchitectureEvidenceResponse(
+                id=architecture_resource_id(version_id, "evidence", item.logical_id),
+                logical_id=item.logical_id,
+                source_record_type=item.source_record_type,
+                path=item.path,
+                artifact_id=item.artifact_id,
+                source_fact_key=item.source_fact_key,
+                source_range=(
+                    None
+                    if item.source_range is None
+                    else _plain_mapping(item.source_range)
+                ),
+                producer_id=item.producer_id,
+                producer_version=item.producer_version,
+                strength=item.strength.value,
+                polarity=item.polarity.value,
+                metadata=_plain_mapping(item.metadata),
+            )
+            for item in rows
+        ]
+        return _collection(items, total, max(len(items), 1), 0)
 
     def _require_page_version(self, version_id: UUID, project_id: UUID) -> None:
         record = self._repository.get_version(version_id, project_id)

@@ -75,7 +75,8 @@ def test_capacity_typical_workload() -> None:
     prep_duration = time.perf_counter() - t0
 
     assert prep_duration < 10.0  # Well within 120s limit
-    assert len(spec.sections[3].diagnostics) == 100  # type: ignore[attr-defined]
+    diag_section = next(s for s in spec.sections if s.section_kind == "diagnostics")
+    assert len(diag_section.diagnostics) == 100  # type: ignore[attr-defined]
 
     renderer = ReportLabPdfRenderer()
     t1 = time.perf_counter()

@@ -7,13 +7,13 @@ accepted, pinned artifacts with SHA256 and length verification.
 
 from __future__ import annotations
 
-import fcntl
 import hashlib
 import io
 import json
 import os
 import shutil
 import stat
+import sys
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, ExitStack, contextmanager
 from datetime import datetime
@@ -21,6 +21,15 @@ from pathlib import Path
 from time import monotonic
 from typing import Literal, Protocol
 from uuid import UUID, uuid5
+
+if sys.platform == "win32":
+    import msvcrt
+
+    fcntl = None  # type: ignore[assignment]
+else:
+    import fcntl
+
+    msvcrt = None
 
 from backend.platform.delivery.artifacts import (
     GeneratedArtifactStore,
@@ -166,11 +175,28 @@ def generation_lock(root: Path, generation_id: UUID) -> Iterator[None]:
         os.O_RDWR | os.O_CREAT | _O_NOFOLLOW | _O_CLOEXEC,
         0o600,
     )
+    locked = False
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if sys.platform == "win32":
+            # msvcrt locks a byte range starting at the current file position.
+            # Ensure byte zero exists so the same lock file works on Windows.
+            if os.fstat(fd).st_size == 0:
+                os.write(fd, b"\0")
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        else:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        locked = True
         yield
     finally:
-        os.close(fd)
+        try:
+            if locked and sys.platform == "win32":
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            elif locked:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
 
 
 class LocalReportArtifactStore(GeneratedArtifactStore[Literal["spec", "pdf"]]):

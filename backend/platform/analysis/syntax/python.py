@@ -743,7 +743,7 @@ def _settings_env_fields(
     """Identify (cls_or_provider, attr, env_var, node) on BaseSettings classes."""
     providers, classes, has_field = _settings_provider_classes(tree)
     provider_by_cls = {cls.name: prov for prov, cls in providers}
-    found: list[tuple[str, str, str, ast.AST]] = []
+    found: list[tuple[str, str, str, ast.expr]] = []
     for cls_name, settings_class in sorted(classes.items()):
         env_prefix = _settings_env_prefix(settings_class)
         prov_name = provider_by_cls.get(cls_name, cls_name)
@@ -956,7 +956,7 @@ def _celery_settings_references(
         module, function = providers[provider]
         if module and function.isidentifier():
             settings[target] = (module, function)
-    found: list[tuple[str, str, str, ast.AST]] = []
+    found: list[tuple[str, str, str, ast.expr]] = []
     for item in ast.walk(tree):
         if not (
             isinstance(item, ast.Call)
@@ -1292,7 +1292,7 @@ def _neo4j_settings_references(
             mod, prov = providers[item.value.func.id]
             if mod and prov.isidentifier():
                 settings_vars[item.targets[0].id] = (mod, prov)
-    found: list[tuple[str, str, str, ast.AST]] = []
+    found: list[tuple[str, str, str, ast.expr]] = []
     for node in ast.walk(tree):
         # Match GraphDatabase.driver(settings.attr) or typed driver_factory(...)
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -1421,35 +1421,65 @@ def _literal_elasticsearch_configurations(
 
 
 def _unwrap_settings_attribute(
-    node: ast.AST, settings_names: dict[str, tuple[str, str]]
+    node: ast.AST,
+    settings_names: dict[str, tuple[str, str]],
+    *,
+    url_vars: dict[str, tuple[str, str, str]] | None = None,
+    make_url_names: frozenset[str] = frozenset(),
 ) -> tuple[str, str, str] | None:
-    """Resolve `settings.attr`, `.get_secret_value()`, or `.replace(...)`."""
+    """Resolve `settings.attr`, `.get_secret_value()`, `.replace`, or `make_url`."""
     cur = node
-    for _ in range(4):
+    for _ in range(6):
         if (
             isinstance(cur, ast.Call)
             and isinstance(cur.func, ast.Attribute)
-            and cur.func.attr in {"get_secret_value", "replace", "strip"}
+            and cur.func.attr
+            in {"get_secret_value", "replace", "strip", "render_as_string"}
         ):
             cur = cur.func.value
+        elif (
+            make_url_names
+            and isinstance(cur, ast.Call)
+            and isinstance(cur.func, ast.Attribute)
+            and cur.func.attr == "set"
+            and isinstance(cur.func.value, ast.Call)
+            and isinstance(cur.func.value.func, ast.Name)
+            and cur.func.value.func.id in make_url_names
+            and len(cur.func.value.args) == 1
+        ):
+            cur = cur.func.value.args[0]
+        elif (
+            make_url_names
+            and isinstance(cur, ast.Call)
+            and isinstance(cur.func, ast.Name)
+            and cur.func.id in make_url_names
+            and len(cur.args) == 1
+        ):
+            cur = cur.args[0]
         else:
             break
-    if (
-        isinstance(cur, ast.Attribute)
-        and isinstance(cur.value, ast.Name)
-        and cur.value.id in settings_names
-    ):
-        mod, prov = settings_names[cur.value.id]
-        return mod, prov, cur.attr
+    if url_vars and isinstance(cur, ast.Name) and cur.id in url_vars:
+        return url_vars[cur.id]
+    if isinstance(cur, ast.Attribute):
+        if isinstance(cur.value, ast.Name) and cur.value.id in settings_names:
+            mod, prov = settings_names[cur.value.id]
+            return mod, prov, cur.attr
+        if (
+            isinstance(cur.value, ast.Call)
+            and isinstance(cur.value.func, ast.Name)
+            and not cur.value.args
+            and not cur.value.keywords
+            and cur.value.func.id in settings_names
+        ):
+            mod, prov = settings_names[cur.value.func.id]
+            return mod, prov, cur.attr
     return None
 
 
-def _sqlalchemy_settings_references(
+def _settings_provider_aliases(
     tree: ast.Module,
 ) -> tuple[tuple[str, str, str, ast.AST], ...]:
-    """Record imported settings references passed to SQLAlchemy create_engine."""
-    if not _is_unshadowed_import(tree, module="sqlalchemy", symbol="create_engine"):
-        return ()
+    """Identify zero-required-arg factories returning an imported settings class."""
     imports = [item for item in tree.body if isinstance(item, ast.ImportFrom)]
     if any(alias.name == "*" for item in imports for alias in item.names):
         return ()
@@ -1466,33 +1496,187 @@ def _sqlalchemy_settings_references(
             providers[binding] = (
                 ("", "") if binding in providers else (imported.module, alias.name)
             )
-    settings_vars: dict[str, tuple[str, str]] = {}
+    aliases: list[tuple[str, str, str, ast.AST]] = []
     for item in tree.body:
+        if not isinstance(item, ast.FunctionDef):
+            continue
+        req_pos = (
+            len(item.args.posonlyargs) + len(item.args.args) - len(item.args.defaults)
+        )
+        req_kw = sum(1 for d in item.args.kw_defaults if d is None)
+        if req_pos > 0 or req_kw > 0:
+            continue
+        ret_target: tuple[str, str] | None = None
+        if isinstance(item.returns, ast.Name) and item.returns.id in providers:
+            mod, cls = providers[item.returns.id]
+            if mod and cls.isidentifier():
+                ret_target = (mod, cls)
+        returned_target: tuple[str, str] | None = None
+        body_stmts = [
+            stmt
+            for stmt in item.body
+            if not (
+                isinstance(stmt, ast.Expr)
+                and isinstance(stmt.value, ast.Constant)
+                and isinstance(stmt.value.value, str)
+            )
+        ]
         if (
-            isinstance(item, ast.Assign)
-            and len(item.targets) == 1
-            and isinstance(item.targets[0], ast.Name)
-            and isinstance(item.value, ast.Call)
-            and isinstance(item.value.func, ast.Name)
-            and not item.value.args
-            and not item.value.keywords
-            and item.value.func.id in providers
+            len(body_stmts) == 1
+            and isinstance(body_stmts[0], ast.Return)
+            and isinstance(body_stmts[0].value, ast.Call)
+            and isinstance(body_stmts[0].value.func, ast.Name)
+            and not body_stmts[0].value.args
+            and not body_stmts[0].value.keywords
+            and body_stmts[0].value.func.id in providers
         ):
-            mod, prov = providers[item.value.func.id]
-            if mod and prov.isidentifier():
-                settings_vars[item.targets[0].id] = (mod, prov)
-    found: list[tuple[str, str, str, ast.AST]] = []
+            mod, cls = providers[body_stmts[0].value.func.id]
+            if mod and cls.isidentifier():
+                returned_target = (mod, cls)
+        target = returned_target or ret_target
+        if target is not None and (
+            returned_target is not None or ret_target is not None
+        ):
+            if (
+                ret_target is not None
+                and returned_target is not None
+                and ret_target != returned_target
+            ):
+                continue
+            aliases.append((item.name, target[0], target[1], item))
+    return tuple(sorted(aliases, key=lambda entry: (entry[0], entry[1], entry[2])))
+
+
+def _sqlalchemy_settings_references(
+    tree: ast.Module,
+) -> tuple[tuple[str, str, str, ast.expr], ...]:
+    """Record imported settings references passed to SQLAlchemy create_engine."""
+    if not _is_unshadowed_import(tree, module="sqlalchemy", symbol="create_engine"):
+        return ()
+    imports = [item for item in tree.body if isinstance(item, ast.ImportFrom)]
+    if any(alias.name == "*" for item in imports for alias in item.names):
+        return ()
+    providers: dict[str, tuple[str, str]] = {}
+    make_url_names: set[str] = set()
+    for imported in imports:
+        if (
+            imported.level
+            or not imported.module
+            or not _SAFE_DOTTED_NAME.fullmatch(imported.module)
+        ):
+            continue
+        for alias in imported.names:
+            binding = alias.asname or alias.name
+            if (
+                imported.module in {"sqlalchemy", "sqlalchemy.engine"}
+                and alias.name == "make_url"
+            ):
+                make_url_names.add(binding)
+            providers[binding] = (
+                ("", "") if binding in providers else (imported.module, alias.name)
+            )
+    # Only accept make_url if not shadowed as a local/function/class name.
+    shadowed = {
+        node.id
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Name)
+        and isinstance(node.ctx, (ast.Store, ast.Del))
+        and node.id in make_url_names
+    } | {
+        node.name
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+        and node.name in make_url_names
+    }
+    safe_make_url = frozenset(make_url_names - shadowed)
+
+    def _collect_assignments(
+        stmts: list[ast.stmt],
+        prov_map: dict[str, tuple[str, str]],
+        s_vars: dict[str, tuple[str, str]],
+        u_vars: dict[str, tuple[str, str, str]],
+        *,
+        include_imports: bool = True,
+    ) -> None:
+        for stmt in stmts:
+            if (
+                include_imports
+                and isinstance(stmt, ast.ImportFrom)
+                and not stmt.level
+                and stmt.module
+                and _SAFE_DOTTED_NAME.fullmatch(stmt.module)
+            ):
+                for alias in stmt.names:
+                    if alias.name == "*":
+                        continue
+                    binding = alias.asname or alias.name
+                    prov_map[binding] = (
+                        ("", "") if binding in prov_map else (stmt.module, alias.name)
+                    )
+                continue
+            target_id: str | None = None
+            value_node: ast.AST | None = None
+            if (
+                isinstance(stmt, ast.Assign)
+                and len(stmt.targets) == 1
+                and isinstance(stmt.targets[0], ast.Name)
+            ):
+                target_id = stmt.targets[0].id
+                value_node = stmt.value
+            elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+                target_id = stmt.target.id
+                value_node = stmt.value
+            if target_id is None or value_node is None:
+                continue
+            if (
+                isinstance(value_node, ast.Call)
+                and isinstance(value_node.func, ast.Name)
+                and not value_node.args
+                and not value_node.keywords
+                and value_node.func.id in prov_map
+            ):
+                mod, prov = prov_map[value_node.func.id]
+                if mod and prov.isidentifier():
+                    s_vars[target_id] = (mod, prov)
+                    u_vars.pop(target_id, None)
+                    continue
+            resolved_url = _unwrap_settings_attribute(
+                value_node,
+                s_vars
+                | {k: v for k, v in prov_map.items() if v[0] and v[1].isidentifier()},
+                url_vars=u_vars,
+                make_url_names=safe_make_url,
+            )
+            if resolved_url is not None:
+                u_vars[target_id] = resolved_url
+                s_vars.pop(target_id, None)
+            else:
+                s_vars.pop(target_id, None)
+                u_vars.pop(target_id, None)
+
+    settings_vars: dict[str, tuple[str, str]] = {}
+    url_vars: dict[str, tuple[str, str, str]] = {}
+    _collect_assignments(
+        tree.body, providers, settings_vars, url_vars, include_imports=False
+    )
+    found: list[tuple[str, str, str, ast.expr]] = []
     for node in ast.walk(tree):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            local_provs = dict(providers)
             local_settings = dict(settings_vars)
+            local_urls = dict(url_vars)
             for arg in (*node.args.args, *node.args.kwonlyargs):
                 if (
                     isinstance(arg.annotation, ast.Name)
-                    and arg.annotation.id in providers
+                    and arg.annotation.id in local_provs
                 ):
-                    mod, prov = providers[arg.annotation.id]
+                    mod, prov = local_provs[arg.annotation.id]
                     if mod and prov.isidentifier():
                         local_settings[arg.arg] = (mod, prov)
+            _collect_assignments(node.body, local_provs, local_settings, local_urls)
+            combined_settings = local_settings | {
+                k: v for k, v in local_provs.items() if v[0] and v[1].isidentifier()
+            }
             for sub in ast.walk(node):
                 if (
                     isinstance(sub, ast.Call)
@@ -1500,7 +1684,12 @@ def _sqlalchemy_settings_references(
                     and sub.func.id == "create_engine"
                     and sub.args
                 ):
-                    resolved = _unwrap_settings_attribute(sub.args[0], local_settings)
+                    resolved = _unwrap_settings_attribute(
+                        sub.args[0],
+                        combined_settings,
+                        url_vars=local_urls,
+                        make_url_names=safe_make_url,
+                    )
                     if resolved is not None:
                         found.append((*resolved, sub.func))
         elif (
@@ -1509,10 +1698,29 @@ def _sqlalchemy_settings_references(
             and node.func.id == "create_engine"
             and node.args
         ):
-            resolved = _unwrap_settings_attribute(node.args[0], settings_vars)
+            combined_settings = settings_vars | {
+                k: v for k, v in providers.items() if v[0] and v[1].isidentifier()
+            }
+            resolved = _unwrap_settings_attribute(
+                node.args[0],
+                combined_settings,
+                url_vars=url_vars,
+                make_url_names=safe_make_url,
+            )
             if resolved is not None:
                 found.append((*resolved, node.func))
-    return tuple(sorted(set(found), key=lambda item: (item[0], item[1], item[2])))
+    return tuple(
+        sorted(
+            set(found),
+            key=lambda item: (
+                item[0],
+                item[1],
+                item[2],
+                item[3].lineno,
+                item[3].col_offset,
+            ),
+        )
+    )
 
 
 class PythonAstAdapter(ParserAdapter):
@@ -1522,7 +1730,7 @@ class PythonAstAdapter(ParserAdapter):
     language_version = (
         f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
     )
-    adapter_version = f"{language_version}+di.2+db.10+mq.7+n4j.3+es.2+dj.2"
+    adapter_version = f"{language_version}+di.2+db.11+mq.7+n4j.3+es.2+dj.2"
     supported_languages = ("python",)
 
     @staticmethod
@@ -1925,12 +2133,27 @@ class PythonAstAdapter(ParserAdapter):
                     )
                 )
 
+            sqlalchemy_settings_refs = _sqlalchemy_settings_references(tree)
+            resolved_settings_calls = {
+                (node.lineno, node.col_offset)
+                for _, _, _, node in sqlalchemy_settings_refs
+            }
+
             for (
                 database_alias,
                 engine,
                 endpoint,
                 node,
             ) in _literal_sqlalchemy_configurations(tree):
+                if (
+                    endpoint is None
+                    and (
+                        getattr(node, "lineno", 0),
+                        getattr(node, "col_offset", 0),
+                    )
+                    in resolved_settings_calls
+                ):
+                    continue
                 rng = source_range(node)
                 accumulator.add(
                     ManifestFact(
@@ -2015,9 +2238,7 @@ class PythonAstAdapter(ParserAdapter):
                     )
                 )
 
-            for module, provider, attribute, node in _sqlalchemy_settings_references(
-                tree
-            ):
+            for module, provider, attribute, node in sqlalchemy_settings_refs:
                 rng = source_range(node)
                 accumulator.add(
                     ManifestFact(
@@ -2033,6 +2254,28 @@ class PythonAstAdapter(ParserAdapter):
                         scope=module,
                         is_dev=False,
                         raw_key=attribute,
+                        range=rng,
+                    )
+                )
+
+            for fn_name, target_module, target_cls, node in _settings_provider_aliases(
+                tree
+            ):
+                rng = source_range(node)
+                accumulator.add(
+                    ManifestFact(
+                        fact_key=build_fact_key(
+                            request.path,
+                            "settings_provider_alias",
+                            f"{fn_name}:{target_module}:{target_cls}",
+                            rng,
+                        ),
+                        manifest_type="settings_provider_alias",
+                        name=target_cls,
+                        version=fn_name,
+                        scope=f"{target_module}:{target_cls}",
+                        is_dev=False,
+                        raw_key=fn_name,
                         range=rng,
                     )
                 )

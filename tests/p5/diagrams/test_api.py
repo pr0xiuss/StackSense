@@ -16,7 +16,7 @@ from backend.platform.analysis.architecture.dto import ArchitectureVersionRespon
 from backend.platform.delivery.contracts import DiagramTemplate
 from backend.platform.diagrams.configuration import DiagramLimits
 from backend.platform.diagrams.contracts import DiagramViewResponse
-from backend.platform.diagrams.model import digest
+from backend.platform.diagrams.model import canonical_bytes, digest
 from tests.p5.diagrams.test_c2_consumers import prepared
 
 
@@ -76,10 +76,8 @@ def boundary():
     app = FastAPI()
     app.include_router(api.router, prefix="/api/v1")
     app.dependency_overrides[get_delegated_context] = lambda: context
-    app.dependency_overrides[
-        api.get_diagram_version_reader
-    ] = lambda: lambda version, project, deadline: Versions().get_version(
-        version, project
+    app.dependency_overrides[api.get_diagram_version_reader] = lambda: (
+        lambda version, project, deadline: Versions().get_version(version, project)
     )
     app.dependency_overrides[api.service_factory] = lambda: lambda: service
     app.dependency_overrides[api.get_delivery_coordinator] = lambda: None
@@ -277,6 +275,34 @@ def test_svg_export_uses_one_verified_read_and_final_authority_check(boundary):
     assert response.status_code == 200, response.text
     assert response.content == svg
     assert calls == ["reference", "verified", "recheck"]
+
+
+def test_json_export_returns_verified_prepared_artifact(boundary):
+    from types import SimpleNamespace
+
+    client, app, record, value, _, _, exact = boundary
+    calls = []
+
+    def recheck(scope, ref):
+        calls.append((scope, ref))
+
+    service = SimpleNamespace(
+        limits=DiagramLimits(),
+        prepared=lambda *args: value,
+        reader=SimpleNamespace(
+            store=SimpleNamespace(authority=SimpleNamespace(recheck=recheck))
+        ),
+    )
+    app.dependency_overrides[api.service_factory] = lambda: lambda: service
+    response = client.get(
+        exact + "/export",
+        params={"project_id": str(record.project_id), "format": "json"},
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.headers["content-type"].startswith("application/json")
+    assert response.content == canonical_bytes(value)
+    assert calls == [(value.descriptor.reference.scope, value.descriptor.reference)]
 
 
 def test_view_strict_json_and_duplicate_body_keys(boundary):

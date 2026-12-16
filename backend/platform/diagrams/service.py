@@ -48,6 +48,7 @@ from backend.platform.diagrams.artifacts import (
     CandidateArtifactWriter,
     GeneratedArtifactStore,
     OperatorArtifactGC,
+    PortableCandidateWriter,
 )
 from backend.platform.diagrams.builders import build_from_source
 from backend.platform.diagrams.configuration import DiagramLimits
@@ -71,9 +72,9 @@ from backend.platform.diagrams.cursors import CursorKey, CursorSigner, DiagramCu
 from backend.platform.diagrams.export import (
     LayoutEngine,
     member_payloads,
+    prepare_diagram,
     prepare_layout,
     reuse_geometry,
-    svg_bytes,
 )
 from backend.platform.diagrams.fonts import DiagramFonts
 from backend.platform.diagrams.model import canonical_bytes, digest
@@ -152,7 +153,7 @@ class DiagramWorkHandler:
         layout: LayoutEngine,
         profile: LayoutProfile,
         limits: DiagramLimits,
-        writer: CandidateArtifactWriter,
+        writer: CandidateArtifactWriter | PortableCandidateWriter,
     ) -> None:
         binding = HandlerProfile.model_validate(binding)
         if (
@@ -187,13 +188,15 @@ class DiagramWorkHandler:
                 metadata_operation(deadline),
                 _local_admission("build", self.limits.max_local_builds),
                 self.repository.build_admission(
-                    context.attempt.work.scope.project_id, self.limits
+                    context.attempt.work.scope.project_id,
+                    self.limits,
+                    scope_key=context.attempt.work.work_id.bytes,
                 ),
             ):
-                if (
-                    shutil.disk_usage(artifacts.STORE_ROOT / "staging").free
-                    < self.limits.min_free_bytes
-                ):
+                staging_root = (
+                    getattr(self.writer, "store_root", artifacts.STORE_ROOT) / "staging"
+                )
+                if shutil.disk_usage(staging_root).free < self.limits.min_free_bytes:
                     raise ValueError("diagram_store_unavailable")
                 return self._execute(context)
         except ExecutionStopped, DeliveryExecutionFailure:
@@ -257,26 +260,17 @@ class DiagramWorkHandler:
             return prior
         budget = SourceBudget(self.limits, deadline, check)
         with self.source(budget) as source:
-            built = build_from_source(
+            built, layout = prepare_diagram(
                 source,
                 CanonicalDiagramScope.from_delivery(a.work.scope),
                 self.binding.slot.template,
-                budget,
-            )
-        check()
-        fonts = DiagramFonts()
-        try:
-            layout = prepare_layout(
-                built,
-                fonts,
                 self.layout,
                 self.profile,
                 self.limits,
                 deadline,
                 context.control,
             )
-        finally:
-            fonts.close()
+        check()
         payloads = member_payloads(built, layout, self.limits, check)
         members = tuple(
             MemberDescriptor.model_validate_json(
@@ -342,16 +336,23 @@ class DiagramReader:
     def read_exact(
         self, scope: VersionScope, reference: ArtifactReference
     ) -> PreparedDiagram:
-        return self.read_verified(scope, reference)[0]
+        deadline = operation_deadline(self.limits.read_seconds)
+        with (
+            _read_errors(),
+            metadata_operation(deadline),
+            _local_admission("read", self.limits.max_local_reads),
+        ):
+            return self._read_exact(scope, reference, deadline, include_svg=False)[0]
 
     def read_verified(
         self, scope: VersionScope, reference: ArtifactReference
     ) -> tuple[PreparedDiagram, bytes]:
-        """Return prepared data and its already verified exact SVG in one read.
+        """Return prepared data and its manifest-verified exact SVG in one read.
 
-        The bytes are checked against deterministic rendering and the accepted
-        descriptor before returning. Export callers must still recheck authority
-        before committing their response, just as other exact-read callers do.
+        The SVG bytes are checked against the immutable accepted manifest, not
+        regenerated with the current renderer. Export callers must still recheck
+        authority before committing their response, just as other exact-read
+        callers do.
         """
         deadline = operation_deadline(self.limits.read_seconds)
         with (
@@ -366,9 +367,16 @@ class DiagramReader:
         scope: VersionScope,
         reference: ArtifactReference,
         deadline: float,
+        *,
+        include_svg: bool = True,
     ) -> tuple[PreparedDiagram, bytes]:
         data: dict[str, bytes] = {}
-        for member in ("spec", "layout", "members", "svg"):
+        members: tuple[Literal["spec", "layout", "members", "svg"], ...] = (
+            ("spec", "layout", "members", "svg")
+            if include_svg
+            else ("spec", "layout", "members")
+        )
+        for member in members:
             if monotonic() >= deadline:
                 raise TimeoutError("diagram_timeout")
             handle = self.store.open_exact(scope, reference, member)
@@ -378,7 +386,7 @@ class DiagramReader:
                 while True:
                     if monotonic() >= deadline:
                         raise TimeoutError("diagram_timeout")
-                    chunk = handle.read(65536)
+                    chunk = handle.read(4 * 1024 * 1024)
                     if not chunk:
                         break
                     count += len(chunk)
@@ -399,16 +407,15 @@ class DiagramReader:
         )
         validator = DiagramValidator(self.limits)
         validator.semantic(spec, catalog)
-        # svg_bytes below performs the full layout validator before emitting.
-        # Do not perform the same expensive immutable-layout validation twice.
+        validator.layout(spec, layout)
 
-        # This deterministic exporter uses prepared paths only, not fonts/ELK.
+        # The SVG is an immutable artifact member verified against the accepted
+        # manifest by open_exact. Do not regenerate it here: renderer upgrades
+        # must not make previously accepted generations unreadable.
         def check() -> None:
             if monotonic() >= deadline:
                 raise TimeoutError("diagram_timeout")
 
-        if svg_bytes(spec, layout, self.limits, check) != data["svg"]:
-            raise ValueError("diagram_integrity_error")
         # The store's authority independently revalidates the committed descriptor.
         authority = self.store.authority
         with authority.pinned(scope, reference) as manifest:
@@ -421,7 +428,7 @@ class DiagramReader:
             )
             authority.recheck(scope, reference)
             check()
-            return result, data["svg"]
+            return result, data.get("svg", b"")
 
     def open_exact(
         self,

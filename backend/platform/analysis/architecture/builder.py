@@ -646,7 +646,6 @@ def _relationship_kind_for_target(
         ArchitectureEntityKind.DATA_REPOSITORY,
         ArchitectureEntityKind.ENDPOINT,
         ArchitectureEntityKind.EXTERNAL_API,
-        ArchitectureEntityKind.DATABASE,
     }:
         return (
             ArchitectureRelationshipKind.DEPENDS_ON,
