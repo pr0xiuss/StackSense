@@ -25,6 +25,22 @@ from backend.platform.ingestion.domain.constants import (
 
 ARCHIVE_EXTENSIONS = {".zip", ".tar", ".gz", ".tgz", ".bz2", ".7z"}
 
+IGNORED_ARCHIVE_DIRS = frozenset(
+    {
+        "venv",
+        ".venv",
+        "node_modules",
+        "__pycache__",
+        ".pytest_cache",
+        ".git",
+        ".svn",
+        ".hg",
+        ".next",
+        ".nuxt",
+        ".gradle",
+    }
+)
+
 _WINDOWS_RESERVED_NAMES = frozenset(
     {"CON", "PRN", "AUX", "NUL"}
     | {f"COM{i}" for i in range(1, 10)}
@@ -231,22 +247,9 @@ class ArchiveExtractor:
             with zipfile.ZipFile(archive_path, "r") as zf:
                 members = zf.infolist()
 
-                if len(members) > MAX_REPOSITORY_FILE_COUNT:
-                    raise MaxFileCountExceededError(
-                        f"Archive contains {len(members)} files, exceeding limit "
-                        f"of {MAX_REPOSITORY_FILE_COUNT}."
-                    )
-
                 total_uncompressed = 0
+                kept_files = 0
                 for member in members:
-                    # Reject symlinks encoded in external attributes
-                    mode = member.external_attr >> 16
-                    if stat.S_ISLNK(mode):
-                        raise SourceValidationError(
-                            f"Archive member '{member.filename}' is a link. "
-                            "Symbolic and hard links are not permitted."
-                        )
-
                     dest_file = _sanitize_and_validate_member_path(
                         member.filename,
                         is_dir=member.is_dir(),
@@ -257,6 +260,23 @@ class ArchiveExtractor:
                         continue
 
                     parts = dest_file.relative_to(destination_dir).as_posix().split("/")
+                    if any(part in IGNORED_ARCHIVE_DIRS for part in parts):
+                        continue
+
+                    kept_files += 1
+                    if kept_files > MAX_REPOSITORY_FILE_COUNT:
+                        raise MaxFileCountExceededError(
+                            f"Archive contains {kept_files} files, exceeding limit "
+                            f"of {MAX_REPOSITORY_FILE_COUNT}."
+                        )
+
+                    # Reject symlinks encoded in external attributes
+                    mode = member.external_attr >> 16
+                    if stat.S_ISLNK(mode):
+                        raise SourceValidationError(
+                            f"Archive member '{member.filename}' is a link. "
+                            "Symbolic and hard links are not permitted."
+                        )
                     file_ext = dest_file.suffix.lower()
                     if file_ext in ARCHIVE_EXTENSIONS:
                         archive_nesting = sum(
@@ -308,14 +328,31 @@ class ArchiveExtractor:
             with tarfile.open(archive_path, "r:*") as tf:
                 members = tf.getmembers()
 
-                if len(members) > MAX_REPOSITORY_FILE_COUNT:
-                    raise MaxFileCountExceededError(
-                        f"Archive contains {len(members)} files, exceeding limit "
-                        f"of {MAX_REPOSITORY_FILE_COUNT}."
-                    )
-
                 total_uncompressed = 0
+                kept_files = 0
                 for member in members:
+                    dest_entry = _sanitize_and_validate_member_path(
+                        member.name,
+                        is_dir=member.isdir(),
+                        destination_dir=destination_dir,
+                        dest_resolved=dest_resolved,
+                    )
+                    if dest_entry is None:
+                        continue
+
+                    parts = (
+                        dest_entry.relative_to(destination_dir).as_posix().split("/")
+                    )
+                    if any(part in IGNORED_ARCHIVE_DIRS for part in parts):
+                        continue
+
+                    kept_files += 1
+                    if kept_files > MAX_REPOSITORY_FILE_COUNT:
+                        raise MaxFileCountExceededError(
+                            f"Archive contains {kept_files} files, exceeding limit "
+                            f"of {MAX_REPOSITORY_FILE_COUNT}."
+                        )
+
                     # Reject symbolic and hard links
                     if member.issym() or member.islnk():
                         raise SourceValidationError(
@@ -336,18 +373,6 @@ class ArchiveExtractor:
                             "Prohibited special device, FIFO, or socket entry: "
                             f"{member.name}"
                         )
-
-                    dest_entry = _sanitize_and_validate_member_path(
-                        member.name,
-                        is_dir=member.isdir(),
-                        destination_dir=destination_dir,
-                        dest_resolved=dest_resolved,
-                    )
-                    if dest_entry is None:
-                        continue
-
-                    rel_entry = dest_entry.relative_to(destination_dir)
-                    parts = rel_entry.as_posix().split("/")
                     file_ext = dest_entry.suffix.lower()
                     if file_ext in ARCHIVE_EXTENSIONS:
                         archive_nesting = sum(

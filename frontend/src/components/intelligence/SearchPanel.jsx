@@ -140,6 +140,13 @@ export function SearchPanel({
     setBannerDismissed(false);
   }, [isSearchReady, searchStatus?.freshness]);
 
+  // Auto-dismiss status banner (ready or not-ready) after 3 seconds
+  useEffect(() => {
+    if (!searchStatus || bannerDismissed) return undefined;
+    const timer = setTimeout(() => setBannerDismissed(true), 3000);
+    return () => clearTimeout(timer);
+  }, [searchStatus, isSearchReady, searchStatus?.freshness, bannerDismissed]);
+
   const handleQuerySubmit = (e) => {
     e.preventDefault();
     onSearch?.();

@@ -281,6 +281,32 @@ def test_tar_symlink_blocked(tmp_path: Path) -> None:
     assert "Symbolic and hard links" in str(exc.value)
 
 
+def test_tar_symlink_in_ignored_venv_dir_skipped(tmp_path: Path) -> None:
+    """Test that symlinks inside ignored dirs like venv/ are skipped safely."""
+    archive_path = tmp_path / "venv_symlink.tar"
+    with tarfile.open(archive_path, "w") as tf:
+        ti_link = tarfile.TarInfo(name="repo/backend/venv/bin/python")
+        ti_link.type = tarfile.SYMTYPE
+        ti_link.linkname = "/usr/bin/python3"
+        tf.addfile(ti_link)
+
+        src_bytes = b"print('ok')\n"
+        ti_file = tarfile.TarInfo(name="repo/src/main.py")
+        ti_file.size = len(src_bytes)
+        import io
+
+        tf.addfile(ti_file, io.BytesIO(src_bytes))
+
+    handler = ArchiveAcquisitionHandler()
+    result = handler.acquire(
+        str(archive_path),
+        revision_identifier=None,
+        temp_root=tmp_path / "work",
+    )
+    assert (result.root_path / "src" / "main.py").is_file()
+    assert not (result.root_path / "backend" / "venv").exists()
+
+
 def test_server_path_archive_allowed(tmp_path: Path) -> None:
     """Test ServerPathAcquisitionHandler extracting allowed staged archive."""
     staged_root = tmp_path / "staged"

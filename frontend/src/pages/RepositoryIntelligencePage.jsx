@@ -201,10 +201,16 @@ export default function RepositoryIntelligencePage({
                   onRetry={deliveryHook.retryWorkItem}
                   userRole={role}
                   architectureModelUrl={`#/projects/${projectId}/repositories/${repositoryId}/analyses/${analysisId}/architecture/${versionId}`}
-                  onSelectSubject={(ref) => queryHook.openEvidence({
-                    entity_id: ref.id,
-                    name: ref.name || ref.id,
-                  })}
+                  onSelectSubject={(ref) => {
+                    if (!ref) {
+                      queryHook.closeEvidence();
+                      return;
+                    }
+                    queryHook.openEvidence({
+                      entity_id: ref.id,
+                      name: ref.name || ref.id,
+                    });
+                  }}
                 />
               </section>
             )}

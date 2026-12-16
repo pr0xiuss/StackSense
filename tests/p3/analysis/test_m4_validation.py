@@ -11,6 +11,7 @@ from backend.platform.analysis.architecture import (
     ArchitectureBuilder,
     ArchitectureCapacityConfig,
     ArchitectureCapacityError,
+    ArchitectureEntityKind,
     ArchitectureRelationship,
     ArchitectureRelationshipKind,
     ArchitectureValidationError,
@@ -339,6 +340,63 @@ def test_containment_cycle_is_rejected_but_dependency_cycles_are_allowed() -> No
     )
     with pytest.raises(ArchitectureValidationError, match="containment hierarchy"):
         ArchitectureValidator(_capacity()).validate(invalid_cycle)
+
+
+def test_contains_allows_worker_and_data_repository_sources() -> None:
+    model = _build(1).document
+    app_entity = model.entities[0]
+    worker_entity = replace(
+        app_entity,
+        logical_id=f"{app_entity.logical_id}/worker-1",
+        name="tasks.urls",
+        kind=ArchitectureEntityKind.WORKER,
+    )
+    endpoint_entity = replace(
+        app_entity,
+        logical_id=f"{app_entity.logical_id}/endpoint-1",
+        name="GET /profile/",
+        kind=ArchitectureEntityKind.ENDPOINT,
+    )
+    contains_rel = ArchitectureRelationship(
+        logical_id=build_relationship_logical_id(
+            project_id=PROJECT_ID,
+            repository_id=REPOSITORY_ID,
+            kind=ArchitectureRelationshipKind.CONTAINS,
+            source_logical_id=worker_entity.logical_id,
+            target_logical_id=endpoint_entity.logical_id,
+        ),
+        kind=ArchitectureRelationshipKind.CONTAINS,
+        source_logical_id=worker_entity.logical_id,
+        target_logical_id=endpoint_entity.logical_id,
+        status=app_entity.status,
+        evidence_ids=app_entity.evidence_ids,
+        source_ir_keys=app_entity.source_ir_keys,
+    )
+    exposes_rel = replace(
+        contains_rel,
+        logical_id=build_relationship_logical_id(
+            project_id=PROJECT_ID,
+            repository_id=REPOSITORY_ID,
+            kind=ArchitectureRelationshipKind.EXPOSES,
+            source_logical_id=app_entity.logical_id,
+            target_logical_id=endpoint_entity.logical_id,
+        ),
+        kind=ArchitectureRelationshipKind.EXPOSES,
+        source_logical_id=app_entity.logical_id,
+        target_logical_id=endpoint_entity.logical_id,
+    )
+    updated = replace(
+        model,
+        entities=(app_entity, worker_entity, endpoint_entity),
+        relationships=(contains_rel, exposes_rel),
+        completeness=replace(
+            model.completeness,
+            architecture_entities=3,
+            architecture_relationships=2,
+        ),
+        content_digest="",
+    )
+    ArchitectureValidator(_capacity()).validate(updated)
 
 
 def test_completeness_and_digest_mismatch_fail_closed() -> None:

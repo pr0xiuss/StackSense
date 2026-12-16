@@ -84,10 +84,30 @@ function write(response) {
   const prefix = Buffer.alloc(4); prefix.writeUInt32BE(body.length);
   process.stdout.write(prefix); process.stdout.write(body);
 }
-function separateStressNetwork(layout, padding = 18) {
+function separateStressNetwork(layout, padding = 64) {
   const nodes = (layout.children || []).map(node => ({ ...node }));
-  let changed = false;
-  for (let pass = 0; pass < 180; pass += 1) {
+  // Gentle deterministic de-crowding pass for dense central clusters
+  for (let pass = 0; pass < 50; pass += 1) {
+    let moved = false;
+    for (let i = 0; i < nodes.length; i += 1) for (let j = i + 1; j < nodes.length; j += 1) {
+      const a = nodes[i], b = nodes[j];
+      const ax = a.x + a.width / 2, ay = a.y + a.height / 2;
+      const bx = b.x + b.width / 2, by = b.y + b.height / 2;
+      let dx = bx - ax, dy = by - ay;
+      if (Math.abs(dx) < 0.01 && Math.abs(dy) < 0.01) { dx = cmp(a.id, b.id) || 1; dy = 0.5; }
+      const dist = Math.hypot(dx, dy);
+      const minCenter = Math.max(285, (a.width + b.width) / 2 + padding, (a.height + b.height) / 2 + padding);
+      if (dist >= minCenter) continue;
+      const push = (minCenter - dist) * 0.28;
+      const ux = dx / dist, uy = dy / dist;
+      a.x -= ux * push; a.y -= uy * push;
+      b.x += ux * push; b.y += uy * push;
+      moved = true;
+    }
+    if (!moved) break;
+  }
+  let changed = true;
+  for (let pass = 0; pass < 220; pass += 1) {
     let collisions = 0;
     for (let i = 0; i < nodes.length; i += 1) for (let j = i + 1; j < nodes.length; j += 1) {
       const a = nodes[i], b = nodes[j];
@@ -97,8 +117,8 @@ function separateStressNetwork(layout, padding = 18) {
       const py = (a.height + b.height) / 2 + padding - Math.abs(dy);
       if (px <= 0 || py <= 0) continue;
       collisions += 1; changed = true;
-      if (px < py) { const step = (px + 0.1) / 2 * (dx < 0 ? -1 : 1); a.x -= step; b.x += step; }
-      else { const step = (py + 0.1) / 2 * (dy < 0 ? -1 : 1); a.y -= step; b.y += step; }
+      if (px < py) { const step = (px + 0.2) / 2 * (dx < 0 ? -1 : 1); a.x -= step; b.x += step; }
+      else { const step = (py + 0.2) / 2 * (dy < 0 ? -1 : 1); a.y -= step; b.y += step; }
     }
     if (!collisions) break;
   }
@@ -115,18 +135,290 @@ function separateStressNetwork(layout, padding = 18) {
   }
   if (!changed) return layout;
   const byId = new Map(nodes.map(node => [node.id, node]));
-  const boundary = (from, to) => {
-    const x = from.x + from.width / 2, y = from.y + from.height / 2;
-    const dx = to.x + to.width / 2 - x, dy = to.y + to.height / 2 - y;
+  const boundary = (from, to, perpOffset = 0) => {
+    const cx = from.x + from.width / 2, cy = from.y + from.height / 2;
+    const tx = to.x + to.width / 2, ty = to.y + to.height / 2;
+    const dx = tx - cx, dy = ty - cy;
+    const dist = Math.max(Math.hypot(dx, dy), 0.001);
+    const nx = -dy / dist, ny = dx / dist;
     const scale = 1 / Math.max(Math.abs(dx) / (from.width / 2), Math.abs(dy) / (from.height / 2), 0.00001);
-    return { x: x + dx * scale, y: y + dy * scale };
+    const bx = Math.max(from.x, Math.min(from.x + from.width, cx + dx * scale + nx * perpOffset));
+    const by = Math.max(from.y, Math.min(from.y + from.height, cy + dy * scale + ny * perpOffset));
+    return { x: bx, y: by };
+  };
+  const pairGroups = new Map();
+  for (const edge of (layout.edges || [])) {
+    const s = edge.sources?.[0], t = edge.targets?.[0];
+    if (!s || !t) continue;
+    const key = cmp(s, t) <= 0 ? `${s}|${t}` : `${t}|${s}`;
+    if (!pairGroups.has(key)) pairGroups.set(key, []);
+    pairGroups.get(key).push(edge);
+  }
+  for (const grp of pairGroups.values()) grp.sort((a, b) => cmp(a.id, b.id));
+  const segIntersectsBox = (p1, p2, box) => {
+    const minX = Math.min(p1.x, p2.x), maxX = Math.max(p1.x, p2.x);
+    const minY = Math.min(p1.y, p2.y), maxY = Math.max(p1.y, p2.y);
+    if (maxX < box.x || minX > box.x + box.width || maxY < box.y || minY > box.y + box.height) return false;
+    for (let t = 0.15; t <= 0.85; t += 0.14) {
+      const px = p1.x + (p2.x - p1.x) * t, py = p1.y + (p2.y - p1.y) * t;
+      if (px >= box.x - 4 && px <= box.x + box.width + 4 && py >= box.y - 4 && py <= box.y + box.height + 4) return true;
+    }
+    return false;
   };
   const edges = (layout.edges || []).map(edge => {
     const source = byId.get(edge.sources?.[0]), target = byId.get(edge.targets?.[0]);
     if (!source || !target || source === target) return edge;
-    return { ...edge, container: layout.id, sections: [{ id: `${edge.id}:spaced`, startPoint: boundary(source,target), endPoint: boundary(target,source) }] };
+    const s = edge.sources[0], t = edge.targets[0];
+    const key = cmp(s, t) <= 0 ? `${s}|${t}` : `${t}|${s}`;
+    const grp = pairGroups.get(key) || [edge];
+    const idx = grp.indexOf(edge);
+    const signedOffset = (idx - (grp.length - 1) / 2) * 24;
+    const startPoint = boundary(source, target, signedOffset * 0.45);
+    const endPoint = boundary(target, source, -signedOffset * 0.45);
+    const dx = endPoint.x - startPoint.x, dy = endPoint.y - startPoint.y;
+    const dist = Math.max(Math.hypot(dx, dy), 0.001);
+    const nx = -dy / dist, ny = dx / dist;
+    let bendOffset = signedOffset;
+    if (grp.length === 1 && dist > 120) {
+      const hitsNode = nodes.some(n => n.id !== source.id && n.id !== target.id && segIntersectsBox(startPoint, endPoint, n));
+      if (hitsNode) bendOffset = ((edge.id.charCodeAt(3) % 2 === 0) ? 1 : -1) * 42;
+    }
+    const midX = (startPoint.x + endPoint.x) / 2 + nx * bendOffset;
+    const midY = (startPoint.y + endPoint.y) / 2 + ny * bendOffset;
+    const bends = Math.abs(bendOffset) > 1 ? [{ x: midX, y: midY }] : [];
+    const labels = (edge.labels || []).map(l => ({
+      ...l,
+      x: midX - (l.width || 0) / 2,
+      y: midY - (l.height || 0) / 2,
+    }));
+    return { ...edge, container: layout.id, labels, sections: [{ id: `${edge.id}:spaced`, startPoint, bendPoints: bends, endPoint }] };
   });
   return { ...layout, children: nodes, edges };
+}
+
+async function layoutDataFlowComponent(r, members, roots, options, rawChildrenMap) {
+  const memberEdges = [...r.edges].filter(e => members.has(e.source) && members.has(e.target)).sort((a, b) => cmp(a.id, b.id));
+  const nodeMap = new Map(r.nodes.filter(n => members.has(n.id)).map(n => [n.id, n]));
+  const incident = new Map([...members].map(id => [id, []]));
+  for (const e of memberEdges) {
+    incident.get(e.source).push({ edge: e, other: e.target, dir: 'out' });
+    incident.get(e.target).push({ edge: e, other: e.source, dir: 'in' });
+  }
+  const isFlatLeaf = id => {
+    const n = nodeMap.get(id);
+    return n && n.parent_id === null && (rawChildrenMap.get(id) || []).length === 0;
+  };
+  const pureSpokesOf = new Map();
+  const claimedSpoke = new Set();
+  const hubCandidates = [...members]
+    .filter(id => isFlatLeaf(id) && incident.get(id).length >= 8)
+    .sort((a, b) => incident.get(b).length - incident.get(a).length || cmp(a, b));
+
+  for (const hubId of hubCandidates) {
+    if (claimedSpoke.has(hubId)) continue;
+    const spokes = [];
+    const seen = new Set();
+    for (const item of incident.get(hubId)) {
+      const sId = item.other;
+      if (sId === hubId || seen.has(sId) || claimedSpoke.has(sId) || !isFlatLeaf(sId)) continue;
+      const sEdges = incident.get(sId);
+      if (sEdges.every(se => se.other === hubId)) {
+        seen.add(sId);
+        spokes.push({ id: sId, dir: item.dir, edgeIds: sEdges.map(se => se.edge.id) });
+      }
+    }
+    if (spokes.length >= 8) {
+      spokes.sort((a, b) => cmp(a.dir, b.dir) || cmp(a.edgeIds[0], b.edgeIds[0]) || cmp(a.id, b.id));
+      pureSpokesOf.set(hubId, spokes);
+      for (const s of spokes) claimedSpoke.add(s.id);
+    }
+  }
+
+  if (pureSpokesOf.size === 0) {
+    const graph = {
+      id: 'root', layoutOptions: options,
+      children: roots.filter(n => members.has(n.id)),
+      edges: memberEdges.map(e => ({
+        id: e.id, sources: [e.source], targets: [e.target],
+        labels: r.labels.filter(l => l.owner_id === e.id).map(l => ({
+          id: l.id, text: l.id, width: l.width / 1000, height: l.height / 1000,
+          layoutOptions: { 'org.eclipse.elk.edgeLabels.placement': 'CENTER' },
+        })),
+      })),
+    };
+    return await new ELK().layout(graph);
+  }
+
+  const coreRoots = roots.filter(n => members.has(n.id) && !claimedSpoke.has(n.id));
+  const coreEdges = memberEdges.filter(e => !claimedSpoke.has(e.source) && !claimedSpoke.has(e.target));
+  const coreGraph = {
+    id: 'root', layoutOptions: options,
+    children: coreRoots,
+    edges: coreEdges.map(e => ({
+      id: e.id, sources: [e.source], targets: [e.target],
+      labels: r.labels.filter(l => l.owner_id === e.id).map(l => ({
+        id: l.id, text: l.id, width: l.width / 1000, height: l.height / 1000,
+        layoutOptions: { 'org.eclipse.elk.edgeLabels.placement': 'CENTER' },
+      })),
+    })),
+  };
+  const output = await new ELK().layout(coreGraph);
+  const coreNodes = (output.children || []).map(n => ({ ...n }));
+  const coreById = new Map(coreNodes.map(n => [n.id, n]));
+
+  // Compute envelope needed around each hub so multiple hubs never collide
+  const spokeW = 190, spokeH = 76, gapX = 36, gapY = 34, hubPadX = 185, hubPadY = 135;
+  const hubEnvelopes = new Map();
+  for (const [hubId, spokes] of pureSpokesOf.entries()) {
+    const n = spokes.length;
+    const perSide = [Math.ceil(n / 4), Math.ceil((n - Math.ceil(n / 4)) / 3), Math.ceil((n - Math.ceil(n / 4) - Math.ceil((n - Math.ceil(n / 4)) / 3)) / 2)];
+    perSide.push(n - perSide[0] - perSide[1] - perSide[2]);
+    const [nL, nR, nT, nB] = perSide;
+    const leftCols = Math.max(1, Math.ceil(nL / 6));
+    const rightCols = Math.max(1, Math.ceil(nR / 6));
+    const topRows = Math.max(1, Math.ceil(nT / 6));
+    const botRows = Math.max(1, Math.ceil(nB / 6));
+    const colHalfH = Math.max(
+      hubPadY,
+      (Math.min(6, Math.max(nL, nR)) * spokeH + Math.max(0, Math.min(6, Math.max(nL, nR)) - 1) * gapY) / 2 + gapY
+    );
+    hubEnvelopes.set(hubId, {
+      left: nL ? hubPadX + leftCols * spokeW + (leftCols - 1) * gapX : 0,
+      right: nR ? hubPadX + rightCols * spokeW + (rightCols - 1) * gapX : 0,
+      top: nT ? colHalfH + topRows * spokeH + (topRows - 1) * gapY : 0,
+      bottom: nB ? colHalfH + botRows * spokeH + (botRows - 1) * gapY : 0,
+      colHalfH,
+      counts: perSide,
+    });
+  }
+
+  // Separate core hubs/nodes if their spoke envelopes overlap
+  for (let pass = 0; pass < 30; pass += 1) {
+    let shifted = false;
+    for (let i = 0; i < coreNodes.length; i += 1) for (let j = i + 1; j < coreNodes.length; j += 1) {
+      const a = coreNodes[i], b = coreNodes[j];
+      const ea = hubEnvelopes.get(a.id) || { left: 24, right: 24, top: 24, bottom: 24 };
+      const eb = hubEnvelopes.get(b.id) || { left: 24, right: 24, top: 24, bottom: 24 };
+      const ax0 = a.x - ea.left, ax1 = a.x + a.width + ea.right, ay0 = a.y - ea.top, ay1 = a.y + a.height + ea.bottom;
+      const bx0 = b.x - eb.left, bx1 = b.x + b.width + eb.right, by0 = b.y - eb.top, by1 = b.y + b.height + eb.bottom;
+      const ox = Math.min(ax1, bx1) - Math.max(ax0, bx0) + 40;
+      const oy = Math.min(ay1, by1) - Math.max(ay0, by0) + 40;
+      if (ox > 0 && oy > 0) {
+        shifted = true;
+        if (ox < oy) {
+          const step = ox / 2;
+          if ((a.x + a.width / 2) <= (b.x + b.width / 2)) { a.x -= step; b.x += step; } else { a.x += step; b.x -= step; }
+        } else {
+          const step = oy / 2;
+          if ((a.y + a.height / 2) <= (b.y + b.height / 2)) { a.y -= step; b.y += step; } else { a.y += step; b.y -= step; }
+        }
+      }
+    }
+    if (!shifted) break;
+  }
+
+  const placedNodes = [...coreNodes];
+  const addedEdges = [];
+  const rootById = new Map(roots.map(rn => [rn.id, rn]));
+
+  for (const [hubId, spokes] of pureSpokesOf.entries()) {
+    const hub = coreById.get(hubId);
+    const env = hubEnvelopes.get(hubId);
+    const [nL, nR, nT, nB] = env.counts;
+    const sides = [
+      { name: 'LEFT', items: spokes.slice(0, nL) },
+      { name: 'RIGHT', items: spokes.slice(nL, nL + nR) },
+      { name: 'TOP', items: spokes.slice(nL + nR, nL + nR + nT) },
+      { name: 'BOTTOM', items: spokes.slice(nL + nR + nT) },
+    ];
+    const hx = hub.x, hy = hub.y, hw = hub.width, hh = hub.height;
+    const hcx = hx + hw / 2, hcy = hy + hh / 2;
+
+    for (const side of sides) {
+      const items = side.items;
+      if (!items.length) continue;
+      const cap = 6;
+      const bands = Math.ceil(items.length / cap);
+      for (let i = 0; i < items.length; i += 1) {
+        const sp = items[i];
+        const sRoot = rootById.get(sp.id);
+        const sw = sRoot.width, sh = sRoot.height;
+        const band = Math.floor(i / cap);
+        const inBandIdx = i % cap;
+        const inBandCount = Math.min(cap, items.length - band * cap);
+        let sx = hx, sy = hy;
+        if (side.name === 'LEFT' || side.name === 'RIGHT') {
+          const totalH = inBandCount * sh + (inBandCount - 1) * gapY;
+          const startY = hcy - totalH / 2;
+          sy = startY + inBandIdx * (sh + gapY);
+          sx = side.name === 'LEFT'
+            ? hx - hubPadX - sw - band * (sw + gapX)
+            : hx + hw + hubPadX + band * (sw + gapX);
+        } else {
+          const totalW = inBandCount * sw + (inBandCount - 1) * gapX;
+          const startX = hcx - totalW / 2;
+          sx = startX + inBandIdx * (sw + gapX);
+          const clearTop = Math.min(hy - hubPadY, hcy - env.colHalfH);
+          const clearBot = Math.max(hy + hh + hubPadY, hcy + env.colHalfH);
+          sy = side.name === 'TOP'
+            ? clearTop - sh - band * (sh + gapY)
+            : clearBot + band * (sh + gapY);
+        }
+        placedNodes.push({ ...sRoot, x: sx, y: sy });
+
+        // Route all edges between this spoke and hub
+        const spokeEdges = memberEdges.filter(e => (e.source === sp.id && e.target === hubId) || (e.source === hubId && e.target === sp.id));
+        spokeEdges.forEach((edge, eIdx) => {
+          const sToH = edge.source === sp.id;
+          const laneShift = (eIdx - (spokeEdges.length - 1) / 2) * 14;
+          const frac = (i + 1) / (items.length + 1);
+          let spPt, hubPt, bends, lblX, lblY;
+          if (side.name === 'LEFT' || side.name === 'RIGHT') {
+            const onLeft = side.name === 'LEFT';
+            spPt = { x: onLeft ? sx + sw : sx, y: sy + sh / 2 + laneShift };
+            hubPt = { x: onLeft ? hx : hx + hw, y: hy + hh * frac + laneShift * 0.4 };
+            const channelRatio = 0.25 + 0.55 * ((i + 0.5) / items.length);
+            const midX = onLeft
+              ? sx + sw + (hx - (sx + sw)) * channelRatio
+              : hx + hw + (sx - (hx + hw)) * (1 - channelRatio);
+            bends = [{ x: midX, y: spPt.y }, { x: midX, y: hubPt.y }];
+            lblX = (spPt.x + midX) / 2;
+            lblY = spPt.y - 12;
+          } else {
+            const onTop = side.name === 'TOP';
+            spPt = { x: sx + sw / 2 + laneShift, y: onTop ? sy + sh : sy };
+            hubPt = { x: hx + hw * frac + laneShift * 0.4, y: onTop ? hy : hy + hh };
+            const channelRatio = 0.25 + 0.55 * ((i + 0.5) / items.length);
+            const midY = onTop
+              ? sy + sh + (hy - (sy + sh)) * channelRatio
+              : hy + hh + (sy - (hy + hh)) * (1 - channelRatio);
+            bends = [{ x: spPt.x, y: midY }, { x: hubPt.x, y: midY }];
+            lblX = spPt.x;
+            lblY = (spPt.y + midY) / 2;
+          }
+          const startPoint = sToH ? spPt : hubPt;
+          const endPoint = sToH ? hubPt : spPt;
+          const orderedBends = sToH ? bends : [...bends].reverse();
+          const eLabels = r.labels.filter(l => l.owner_id === edge.id).map(l => ({
+            id: l.id, text: l.id, width: l.width / 1000, height: l.height / 1000,
+            x: lblX - (l.width / 1000) / 2,
+            y: lblY - (l.height / 1000) / 2,
+          }));
+          addedEdges.push({
+            id: edge.id, sources: [edge.source], targets: [edge.target],
+            container: 'root', labels: eLabels,
+            sections: [{ id: `${edge.id}:hub`, startPoint, bendPoints: orderedBends, endPoint }],
+          });
+        });
+      }
+    }
+  }
+
+  return {
+    ...output,
+    children: placedNodes,
+    edges: [...(output.edges || []), ...addedEdges],
+  };
 }
 async function layout(r) {
   const simple = r.profile.id === 'simple_layered_v1';
@@ -178,20 +470,33 @@ async function layout(r) {
   }
   const parts=[];
   for(const [key, members] of [...components.entries()].sort((a,b)=>cmp(a[0],b[0]))) {
-    const graph = {id:'root',layoutOptions:options,children:roots.filter(n=>members.has(n.id)),
-      edges:[...r.edges].filter(e=>members.has(e.source)).sort((a,b)=>cmp(a.id,b.id)).map(e=>({id:e.id,sources:[e.source],targets:[e.target],
-        // ELK ignores empty-text labels even with measured dimensions. Pass
-        // only their opaque IDs (never source text) and label-scoped placement
-        // so the engine reserves space instead of stacking them at (0,0).
-        labels:r.labels.filter(l=>l.owner_id===e.id).map(l=>({id:l.id,text:l.id,width:l.width/1000,height:l.height/1000,
-          layoutOptions:{'org.eclipse.elk.edgeLabels.placement':'CENTER'}}))}))};
-    let output=await new ELK().layout(graph);
+    let output;
+    if (r.profile.id === 'data_flow_v2') {
+      output = await layoutDataFlowComponent(r, members, roots, options, children);
+    } else {
+      const graph = {id:'root',layoutOptions:options,children:roots.filter(n=>members.has(n.id)),
+        edges:[...r.edges].filter(e=>members.has(e.source)).sort((a,b)=>cmp(a.id,b.id)).map(e=>({id:e.id,sources:[e.source],targets:[e.target],
+          // ELK ignores empty-text labels even with measured dimensions. Pass
+          // only their opaque IDs (never source text) and label-scoped placement
+          // so the engine reserves space instead of stacking them at (0,0).
+          labels:r.labels.filter(l=>l.owner_id===e.id).map(l=>({id:l.id,text:l.id,width:l.width/1000,height:l.height/1000,
+            layoutOptions:{'org.eclipse.elk.edgeLabels.placement':'CENTER'}}))}))};
+      output=await new ELK().layout(graph);
+    }
     if(!Number.isFinite(output.width)||!Number.isFinite(output.height)||output.width>1000000||output.height>1000000) throw Error('capacity');
     if(template.algorithm==='stress') output=separateStressNetwork(output);
-    const minX=Math.min(0,...(output.children||[]).map(n=>n.x||0));
-    const minY=Math.min(0,...(output.children||[]).map(n=>n.y||0));
-    const maxX=Math.max(output.width,...(output.children||[]).map(n=>(n.x||0)+n.width));
-    const maxY=Math.max(output.height,...(output.children||[]).map(n=>(n.y||0)+n.height));
+    const allPts = [];
+    for (const n of (output.children || [])) allPts.push({ x: n.x || 0, y: n.y || 0 }, { x: (n.x || 0) + n.width, y: (n.y || 0) + n.height });
+    if (r.profile.id === 'data_flow_v2' || r.profile.id === 'dependency_map_v2') {
+      for (const e of (output.edges || [])) {
+        for (const s of (e.sections || [])) allPts.push(s.startPoint, ...(s.bendPoints || []), s.endPoint);
+        for (const l of (e.labels || [])) allPts.push({ x: l.x || 0, y: l.y || 0 }, { x: (l.x || 0) + (l.width || 0), y: (l.y || 0) + (l.height || 0) });
+      }
+    }
+    const minX=Math.min(0,...allPts.map(p=>p.x));
+    const minY=Math.min(0,...allPts.map(p=>p.y));
+    const maxX=Math.max(output.width,...allPts.map(p=>p.x));
+    const maxY=Math.max(output.height,...allPts.map(p=>p.y));
     const width=maxX-minX,height=maxY-minY;
     if(!Number.isFinite(width)||!Number.isFinite(height)||width>1000000||height>1000000) throw Error('capacity');
     parts.push({key,output,offsetX:-minX,offsetY:-minY,width,height});
