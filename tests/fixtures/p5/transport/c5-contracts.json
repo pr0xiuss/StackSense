@@ -890,9 +890,33 @@
               "default": null,
               "title": "Source Id"
             },
+            "source_kind": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Source Kind"
+            },
             "source_logical_id": {
               "title": "Source Logical Id",
               "type": "string"
+            },
+            "source_name": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Source Name"
             },
             "status": {
               "title": "Status",
@@ -911,9 +935,33 @@
               "default": null,
               "title": "Target Id"
             },
+            "target_kind": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Target Kind"
+            },
             "target_logical_id": {
               "title": "Target Logical Id",
               "type": "string"
+            },
+            "target_name": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Target Name"
             }
           },
           "required": [
@@ -10386,9 +10434,33 @@
               "default": null,
               "title": "Source Id"
             },
+            "source_kind": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Source Kind"
+            },
             "source_logical_id": {
               "title": "Source Logical Id",
               "type": "string"
+            },
+            "source_name": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Source Name"
             },
             "status": {
               "title": "Status",
@@ -10407,9 +10479,33 @@
               "default": null,
               "title": "Target Id"
             },
+            "target_kind": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Target Kind"
+            },
             "target_logical_id": {
               "title": "Target Logical Id",
               "type": "string"
+            },
+            "target_name": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Target Name"
             }
           },
           "required": [
@@ -17551,12 +17647,29 @@
               "title": "Knowledge Key",
               "type": "string"
             },
+            "namespace": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Namespace"
+            },
             "rank_tier": {
               "default": 2,
               "maximum": 2,
               "minimum": 1,
               "title": "Rank Tier",
               "type": "integer"
+            },
+            "safe_metadata": {
+              "additionalProperties": true,
+              "title": "Safe Metadata",
+              "type": "object"
             },
             "scope": {
               "$ref": "#/$defs/VersionScope"
@@ -17565,6 +17678,18 @@
               "minimum": 0.0,
               "title": "Score",
               "type": "number"
+            },
+            "source_kind": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Source Kind"
             },
             "source_logical_id": {
               "anyOf": [
@@ -17589,6 +17714,18 @@
               ],
               "default": null
             },
+            "source_title": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Source Title"
+            },
             "status": {
               "anyOf": [
                 {
@@ -17601,6 +17738,18 @@
               "default": null,
               "title": "Status"
             },
+            "target_kind": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Target Kind"
+            },
             "target_logical_id": {
               "anyOf": [
                 {
@@ -17612,6 +17761,18 @@
               ],
               "default": null,
               "title": "Target Logical Id"
+            },
+            "target_title": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Target Title"
             },
             "title": {
               "title": "Title",
@@ -17849,6 +18010,21 @@
         "capabilities": {
           "$ref": "#/$defs/SearchCapabilities"
         },
+        "category_counts": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "type": "integer"
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Category Counts"
+        },
         "generation_id": {
           "format": "uuid",
           "title": "Generation Id",
@@ -17884,6 +18060,19 @@
         },
         "scope": {
           "$ref": "#/$defs/VersionScope"
+        },
+        "took_ms": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Took Ms"
         },
         "total_hits": {
           "minimum": 0,

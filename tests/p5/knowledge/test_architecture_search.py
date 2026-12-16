@@ -37,7 +37,9 @@ def test_fallback_label_from_logical_id_extracts_readable_name():
         "application~root%3Afastapi/backend%2Fplatform%2Fauth_service.py~service"
     )
     assert _fallback_label_from_logical_id(uri) == "auth_service.py"
-    assert _fallback_label_from_logical_id("FastAPI application") == "FastAPI application"
+    assert (
+        _fallback_label_from_logical_id("FastAPI application") == "FastAPI application"
+    )
 
 
 def test_es_backend_builds_prefix_fuzzy_multitoken_and_aggs_query():
@@ -119,7 +121,9 @@ def test_es_backend_builds_prefix_fuzzy_multitoken_and_aggs_query():
     assert meta == {"category_counts": {"entity": 1, "relationship": 3}, "took_ms": 7}
 
 
-def test_search_reader_populates_category_counts_and_resolves_relationships(monkeypatch):
+def test_search_reader_populates_category_counts_and_resolves_relationships(
+    monkeypatch,
+):
     scope = make_test_scope()
     gen_id = uuid4()
     rel_rec = KnowledgeRecord.create(
@@ -190,7 +194,9 @@ def test_search_reader_populates_category_counts_and_resolves_relationships(monk
     monkeypatch.setattr(
         repo_mod.SearchPublicationPort,
         "require_accepted",
-        lambda self, r: SimpleNamespace(index_name="stacksense-search-test", index_uuid="idx-uuid"),
+        lambda self, r: SimpleNamespace(
+            index_name="stacksense-search-test", index_uuid="idx-uuid"
+        ),
     )
 
     fake_repo = SimpleNamespace(

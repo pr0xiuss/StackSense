@@ -160,7 +160,7 @@ def test_report_pipeline_end_to_end(test_db, tmp_path) -> None:
         context.attempt.work.scope, accepted_output.reference
     )
     assert spec.c4_version == "1.0.0"
-    assert len(spec.sections) == 6
+    assert len(spec.sections) == 8
     assert manifest.generation_id == candidate_id
 
     # Open verified PDF handle
