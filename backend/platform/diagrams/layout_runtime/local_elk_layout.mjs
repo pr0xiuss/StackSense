@@ -293,6 +293,7 @@ async function layoutDataFlowComponent(r, members, roots, options, rawChildrenMa
   }
 
   // Separate core hubs/nodes if their spoke envelopes overlap
+  const origCorePos = new Map(coreNodes.map(n => [n.id, { x: n.x, y: n.y }]));
   for (let pass = 0; pass < 30; pass += 1) {
     let shifted = false;
     for (let i = 0; i < coreNodes.length; i += 1) for (let j = i + 1; j < coreNodes.length; j += 1) {
@@ -320,6 +321,35 @@ async function layoutDataFlowComponent(r, members, roots, options, rawChildrenMa
   const placedNodes = [...coreNodes];
   const addedEdges = [];
   const rootById = new Map(roots.map(rn => [rn.id, rn]));
+
+  // Keep ELK-routed core edges attached to shifted core nodes
+  const updatedCoreEdges = (output.edges || []).map(edge => {
+    const sId = edge.sources?.[0], tId = edge.targets?.[0];
+    const sOrig = origCorePos.get(sId), tOrig = origCorePos.get(tId);
+    const sCur = coreById.get(sId), tCur = coreById.get(tId);
+    if (!sOrig || !tOrig || !sCur || !tCur) return edge;
+    const dSx = sCur.x - sOrig.x, dSy = sCur.y - sOrig.y;
+    const dTx = tCur.x - tOrig.x, dTy = tCur.y - tOrig.y;
+    if (dSx === 0 && dSy === 0 && dTx === 0 && dTy === 0) return edge;
+    const sections = (edge.sections || []).map(sec => {
+      const startPoint = { x: sec.startPoint.x + dSx, y: sec.startPoint.y + dSy };
+      const endPoint = { x: sec.endPoint.x + dTx, y: sec.endPoint.y + dTy };
+      let bendPoints;
+      if (dSx === dTx && dSy === dTy) {
+        bendPoints = (sec.bendPoints || []).map(p => ({ x: p.x + dSx, y: p.y + dSy }));
+      } else {
+        const midX = (startPoint.x + endPoint.x) / 2;
+        bendPoints = [{ x: midX, y: startPoint.y }, { x: midX, y: endPoint.y }];
+      }
+      return { ...sec, startPoint, bendPoints, endPoint };
+    });
+    const labels = (edge.labels || []).map(l => ({
+      ...l,
+      x: (l.x || 0) + (dSx + dTx) / 2,
+      y: (l.y || 0) + (dSy + dTy) / 2,
+    }));
+    return { ...edge, sections, labels };
+  });
 
   for (const [hubId, spokes] of pureSpokesOf.entries()) {
     const hub = coreById.get(hubId);
@@ -373,10 +403,11 @@ async function layoutDataFlowComponent(r, members, roots, options, rawChildrenMa
           const laneShift = (eIdx - (spokeEdges.length - 1) / 2) * 14;
           const frac = (i + 1) / (items.length + 1);
           let spPt, hubPt, bends, lblX, lblY;
+          const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
           if (side.name === 'LEFT' || side.name === 'RIGHT') {
             const onLeft = side.name === 'LEFT';
-            spPt = { x: onLeft ? sx + sw : sx, y: sy + sh / 2 + laneShift };
-            hubPt = { x: onLeft ? hx : hx + hw, y: hy + hh * frac + laneShift * 0.4 };
+            spPt = { x: onLeft ? sx + sw : sx, y: clamp(sy + sh / 2 + laneShift, sy + 4, sy + sh - 4) };
+            hubPt = { x: onLeft ? hx : hx + hw, y: clamp(hy + hh * frac + laneShift * 0.4, hy + 4, hy + hh - 4) };
             const channelRatio = 0.25 + 0.55 * ((i + 0.5) / items.length);
             const midX = onLeft
               ? sx + sw + (hx - (sx + sw)) * channelRatio
@@ -386,8 +417,8 @@ async function layoutDataFlowComponent(r, members, roots, options, rawChildrenMa
             lblY = spPt.y - 12;
           } else {
             const onTop = side.name === 'TOP';
-            spPt = { x: sx + sw / 2 + laneShift, y: onTop ? sy + sh : sy };
-            hubPt = { x: hx + hw * frac + laneShift * 0.4, y: onTop ? hy : hy + hh };
+            spPt = { x: clamp(sx + sw / 2 + laneShift, sx + 4, sx + sw - 4), y: onTop ? sy + sh : sy };
+            hubPt = { x: clamp(hx + hw * frac + laneShift * 0.4, hx + 4, hx + hw - 4), y: onTop ? hy : hy + hh };
             const channelRatio = 0.25 + 0.55 * ((i + 0.5) / items.length);
             const midY = onTop
               ? sy + sh + (hy - (sy + sh)) * channelRatio
@@ -417,7 +448,7 @@ async function layoutDataFlowComponent(r, members, roots, options, rawChildrenMa
   return {
     ...output,
     children: placedNodes,
-    edges: [...(output.edges || []), ...addedEdges],
+    edges: [...updatedCoreEdges, ...addedEdges],
   };
 }
 async function layout(r) {
